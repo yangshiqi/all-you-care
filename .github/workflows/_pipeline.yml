@@ -40,7 +40,10 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          PREVIEW_EMAIL_TO: ${{ secrets.PREVIEW_EMAIL_TO }}
+          PREVIEW_EMAIL_TO: >-
+            ${{ inputs.channel == 'infra' && inputs.step == 'render' && secrets.INFRA_WEEKLY_EXTRA_EMAIL_TO
+                && format('{0}{1}{2}', secrets.PREVIEW_EMAIL_TO, (secrets.PREVIEW_EMAIL_TO && ',' || ''), secrets.INFRA_WEEKLY_EXTRA_EMAIL_TO)
+                || secrets.PREVIEW_EMAIL_TO }}
           # Only the `deliver` step reads this. CI = always live; the safety
           # gate exists to protect local dev / staging against accidental sends.
           DELIVER_LIVE: '1'
