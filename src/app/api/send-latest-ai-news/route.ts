@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { hasPublishedAiReceipt } from '../../../../pipeline/src/lib/aiDelivery';
+import { todayCst } from '../../../../pipeline/src/lib/time';
 
 /**
  * 模式配置 — 现在统一读 pipeline `issues` 表，按 channel 区分。
@@ -133,6 +135,28 @@ async function getListContacts(listId: number, apiKey: string) {
  * @param issueId - 可选：直接指定 issue id；否则取最新的 lang=zh_CN AND delivered=false
  */
 async function getIssueForDelivery(channel: string, issueId?: number) {
+  // Recheck at the transport boundary, including callers outside the dashboard.
+  // The AI transport must never choose a different issue on its own.
+  if (channel === 'ai') {
+    if (!Number.isSafeInteger(issueId) || !issueId || issueId < 1) {
+      throw new Error('An exact AI issue ID is required');
+    }
+    const url = process.env.SUPABASE_URL;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!url || !key) throw new Error('AI delivery verification is not configured');
+    const db = createClient(url, key, { auth: { persistSession: false } });
+    const lockExpiry = new Date(Date.now() - 5 * 60_000).toISOString();
+    const { data, error } = await db.from('issues')
+      .select('id, title, content_html, published_at, lang, channel, pre_publish_id')
+      .eq('id', issueId).eq('channel', 'ai').eq('lang', 'zh_CN').eq('delivered', false)
+      .gte('published_at', todayCst().isoStart).gte('delivering_at', lockExpiry).maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data || !await hasPublishedAiReceipt(db, data.pre_publish_id)) {
+      throw new Error('AI issue is not eligible for delivery');
+    }
+    return data;
+  }
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 

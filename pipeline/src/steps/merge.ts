@@ -151,7 +151,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   // day. Without this, a manual `ai-publish` workflow_dispatch after the 08:30
   // cron silently builds a duplicate same-day issue from whatever scored_drafts
   // arrived in between (this is how issues 29 and pp 12 happened historically).
-  // To force a regenerate, delete today's pre_publish row first.
+  // An admitted AI row must be resumed explicitly by ID; do not delete it to recover.
   const { data: existing } = await db.from('pre_publish')
     .select('id, title, created_at')
     .eq('channel', channel.name)

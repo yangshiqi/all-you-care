@@ -6,7 +6,7 @@
 
 import type { StepContext, StepResult } from '../cli.js';
 import type { IssueRow } from '../lib/db.js';
-import { readFreshness } from '../lib/freshness.js';
+import { confirmedAiSend, hasPublishedAiReceipt } from '../lib/aiDelivery.js';
 import { todayCst } from '../lib/time.js';
 
 export async function run(ctx: StepContext): Promise<StepResult> {
@@ -18,11 +18,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
     const { data: issue, error: issueError } = await db.from('issues').select('pre_publish_id')
       .eq('id', ctx.rowId).eq('channel', 'ai').maybeSingle();
     if (issueError) throw new Error(issueError.message);
-    if (!issue?.pre_publish_id) return { processed: 0, skipped: 1, failed: 0, notes: 'no AI issue provenance' };
-    const { data: pp, error: ppError } = await db.from('pre_publish').select('content_md')
-      .eq('id', issue.pre_publish_id).eq('channel', 'ai').eq('published', true).maybeSingle();
-    if (ppError) throw new Error(ppError.message);
-    if (!pp || !readFreshness(pp.content_md)) {
+    if (!await hasPublishedAiReceipt(db, issue?.pre_publish_id ?? null)) {
       return { processed: 0, skipped: 1, failed: 0, notes: 'AI issue lacks a valid freshness receipt' };
     }
   }
@@ -143,7 +139,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
       if (resp.status === 207) bodySuccess = false;
     }
 
-    if (!bodySuccess) {
+    if (!bodySuccess || (channel.name === 'ai' && !confirmedAiSend(parsedBody))) {
       throw new Error(
         `route reported failure (HTTP ${resp.status}): ${modeError ?? bodyText.slice(0, 200)}`,
       );
