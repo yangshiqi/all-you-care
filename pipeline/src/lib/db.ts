@@ -232,6 +232,13 @@ export const commit = {
     rpc<number>(db, 'score_commit', {
       p_channel: channel, p_draft_id: draftId, p_scored_content: scored,
     }),
+  mergeAiPage: (db: SupabaseClient, args: {
+    title: string; summary: string; contentMd: string; tags: string[]; coverImage: string | null;
+    rows: { id: number; claim_id: string | null; continuation: string | null }[];
+  }) => rpc<number>(db, 'merge_commit_ai_page', {
+    p_title: args.title, p_summary: args.summary, p_content_md: args.contentMd,
+    p_tags: args.tags, p_cover_image: args.coverImage, p_rows: args.rows,
+  }),
   merge: (db: SupabaseClient, channel: Channel, args: {
     title: string; summary: string | null; contentMd: string;
     tags: string[]; coverImage: string | null; sourceScoredIds: number[];

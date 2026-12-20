@@ -54,8 +54,8 @@ it('moves beyond a held first batch, then releases it without charging retries',
     log: { info: vi.fn(), error: vi.fn(), warn: vi.fn() }, now: new Date('2026-12-18T01:00:00Z'),
   } as unknown as StepContext;
   await expect(run(ctx)).resolves.toMatchObject({ rowId: 80, processed: 1, skipped: 51, failed: 0 });
-  expect(rpc.mock.calls.map(call => call[0])).toEqual(['merge_commit']);
-  expect(rpc.mock.calls[0]![1].p_source_scored_ids).toEqual([51]);
+  expect(rpc.mock.calls.map(call => call[0])).toEqual(['merge_commit_ai_page']);
+  expect(rpc.mock.calls[0]![1].p_rows).toEqual([{ id: 51, claim_id: 'newer', continuation: null }]);
   expect(values).toHaveBeenCalledTimes(51);
   expect(order).toHaveBeenCalledWith('editorial_queue_at', { ascending: true });
   expect(filters.mock.calls).toEqual([['id', older.map(row => row.id)], ['id', [51, 52]]]);

@@ -35,13 +35,16 @@ async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedR
   // Normal runs cover the previous and current Beijing calendar days. Monday
   // also admits Saturday because there is no Sunday daily issue.
   const { start } = aiEditorialWindow(now);
+  // A valid receipt reserves its approved claims during recovery even if the
+  // issue has not published yet. Receipt-less legacy rows reserve nothing.
   const { data: recent, error } = await db.from('pre_publish')
-    .select('content_md').eq('channel', 'ai').eq('published', true).eq('issue_type', 'daily')
+    .select('content_md').eq('channel', 'ai').eq('issue_type', 'daily')
     .gte('created_at', `${start}T00:00:00+08:00`);
   if (error) throw new Error(`freshness history: ${error.message}`);
   const previous = (recent ?? []).flatMap(r => readFreshness(r.content_md)?.claims ?? []);
+  const continuations = new Map<number, string>();
   const claims = await admitDailyClaims(ctx, claimed, start, today.date,
-    new Set(previous.map(eventKey)), new Set(previous.map(evidenceKey)), acceptedRows, nextOffsets);
+    new Set(previous.map(eventKey)), new Set(previous.map(evidenceKey)), acceptedRows, nextOffsets, continuations);
   if (!claims.length) {
     log.warn({ event: 'freshness_hold', start, end: today.date }, 'no verified new AI facts; issue held');
     return undefined;
@@ -66,9 +69,11 @@ async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedR
     cover: { description: cover.description, link: cover.link },
     freshness: { version: 1, claims },
   };
-  const id = await commit.merge(db, channel.name, {
-    title, summary, contentMd: JSON.stringify(finalPayload), tags: [],
-    coverImage: cover.url, sourceScoredIds: [...acceptedRows],
+  const id = await commit.mergeAiPage(db, {
+    title, summary, contentMd: JSON.stringify(finalPayload), tags: [], coverImage: cover.url,
+    rows: claimed.filter(row => acceptedRows.has(row.id)).map(row => ({
+      id: row.id, claim_id: row.claim_id, continuation: continuations.get(row.id) ?? null,
+    })),
   });
   log.info({ event: 'merge_ok', pre_publish_id: id, title, top_picks: top.length, approved_claims: claims.length }, '');
   return id;

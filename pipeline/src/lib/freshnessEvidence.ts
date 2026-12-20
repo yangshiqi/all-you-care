@@ -2,7 +2,7 @@ import sanitizeHtml from 'sanitize-html';
 import type { StepContext } from '../cli.js';
 import { resolveLlm } from '../channels/types.js';
 import type { ScoredDraftRow, NewsItemRow } from './db.js';
-import { parseScoredEvents } from './eventDedup.js';
+import { parseScoredEvents, type RawEvent } from './eventDedup.js';
 import { callLlm } from './llm.js';
 import { trackUsage } from './usage.js';
 import { sourceUrl, validateProposal, selectFreshClaims, type EvidenceSource, type FreshCandidate, type FreshClaim } from './freshness.js';
@@ -20,6 +20,7 @@ export async function admitDailyClaims(
   previousEvidence: ReadonlySet<string> = new Set(),
   acceptedRows?: Set<number>,
   nextOffsets?: Map<number, number>,
+  continuations?: Map<number, string>,
 ): Promise<FreshClaim[]> {
   const { db, channel, log } = ctx;
   const { data: drafts, error: draftError } = await db.from('drafts').select('id, source_item_ids')
@@ -47,11 +48,13 @@ export async function admitDailyClaims(
     urls.set(row.id, new Set([url, sourceUrl(row.link)].filter((u): u is string => !!u)));
   }
   type Candidate = FreshCandidate & { title: string; description: string };
+  type StagedCandidate = Omit<Candidate, 'id'> & { raw: RawEvent };
   const rowByCandidate = new Map<number, number>();
-  const staged: { rowId: number; rank: number; nextOffset: number; candidate: Omit<Candidate, 'id'> }[] = [];
+  const staged: { rowId: number; rank: number; nextOffset: number; candidate: StagedCandidate }[] = [];
+  const localByRow = new Map<number, StagedCandidate[]>();
   let totalCandidates = 0;
   for (const row of scored) {
-    const local: Omit<Candidate, 'id'>[] = [];
+    const local: StagedCandidate[] = [];
     const seen = new Set<string>();
     for (const e of parseScoredEvents(row.content)) {
       const links = new Set(e.links.map(sourceUrl));
@@ -62,9 +65,10 @@ export async function admitDailyClaims(
       const key = JSON.stringify([e.title, e.description, [...sourceIds].sort()]);
       if (seen.has(key)) continue;
       seen.add(key);
-      local.push({ title: e.title.slice(0, 160), description: e.description.slice(0, 300), score: e.score, sourceIds });
+      local.push({ title: e.title.slice(0, 160), description: e.description.slice(0, 300), score: e.score, sourceIds, raw: e });
     }
     local.sort((a, b) => b.score - a.score);
+    localByRow.set(row.id, local);
     totalCandidates += local.length;
     const cursor = row.editorial_candidate_offset ?? 0;
     const offset = cursor < local.length ? cursor : 0;
@@ -79,7 +83,8 @@ export async function admitDailyClaims(
   const candidates = page.map((entry, index): Candidate => {
     const id = index + 1;
     rowByCandidate.set(id, entry.rowId);
-    return { id, ...entry.candidate };
+    const { raw: _raw, ...candidate } = entry.candidate;
+    return { id, ...candidate };
   });
   const cfg = resolveLlm(channel, 'merge');
   async function ask(prompt: string, step: string) {
@@ -132,7 +137,20 @@ persona 可选 creator、engineer、investor、null。没有符合条件则 prop
     }
     proposed.push(...checked);
   }
-  for (const item of page) nextOffsets?.set(item.rowId, item.nextOffset);
+  const progress = new Map<number, number>();
+  for (const item of page) progress.set(item.rowId, item.nextOffset);
+  for (const [rowId, offset] of progress) {
+    nextOffsets?.set(rowId, offset);
+    const local = localByRow.get(rowId)!;
+    if (offset > 0 && continuations) {
+      // Only the never-examined suffix continues. Wrapping the original row
+      // after an issue commit could replay a claim whose draft isn't public yet.
+      continuations.set(rowId, local.slice(offset).map(({ raw: event }) => [
+        '#### ' + event.title, '**原文**: ' + event.description,
+        '**链接**: ' + event.links.join(' | '), '**热度**: ' + event.score + '/10',
+      ].join('\n')).join('\n\n'));
+    }
+  }
   const result = selectFreshClaims(proposed, approvals, previous, previousEvidence);
   for (const claim of result) {
     const rowId = rowByCandidate.get(claim.candidateId);

@@ -110,3 +110,25 @@ it('continues past the persistent cursor for an oversized scored row', async () 
   expect(JSON.parse(llm.mock.calls[5]![0].prompt.split('数据：').at(-1)).candidates[0].title).toBe('Candidate 51');
   expect(cursors.get(7)).toBe(0);
 });
+
+it('carries only the unseen action when the first action from its row is retained', async () => {
+  llm.mockReset().mockResolvedValueOnce(response({ proposals: [proposal] }))
+    .mockResolvedValueOnce(response({ approved: [0] }));
+  for (let i = 0; i < 4; i++) llm.mockResolvedValueOnce(response({ proposals: [] }));
+  const heading = (name: string, score: number) => [
+    '#### ' + name, '**链接**: ' + url, '**热度**: ' + score,
+  ].join('\n');
+  const rows = Array.from({ length: 50 }, (_, i) => ({
+    ...inputs[0]!, id: i + 7, content: heading('First action ' + i, 9),
+  }));
+  rows[0]!.content += '\n' + heading('Unseen independent action', 8);
+  const accepted = new Set<number>();
+  const continuations = new Map<number, string>();
+  const selected = await admitDailyClaims(context(), rows, '2026-12-17', '2026-12-18',
+    new Set(), new Set(), accepted, new Map(), continuations);
+  expect(selected.map(c => c.title)).toEqual([proposal.title]);
+  expect([...accepted]).toEqual([7]);
+  expect(continuations.get(7)).toContain('Unseen independent action');
+  expect(continuations.get(7)).not.toContain('First action');
+  expect(continuations.size).toBe(1);
+});
