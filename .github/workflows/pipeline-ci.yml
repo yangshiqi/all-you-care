@@ -4,6 +4,9 @@ on:
     paths:
       - 'pipeline/**'
       - '.github/workflows/_pipeline.yml'
+      - '.github/workflows/ai-publish.yml'
+      - '.github/workflows/ai-weekly.yml'
+      - '.github/workflows/ai-deliver.yml'
       - '.github/workflows/pipeline-ci.yml'
 
 jobs:

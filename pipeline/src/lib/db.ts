@@ -142,6 +142,23 @@ async function rpc<T>(db: SupabaseClient, name: string, args: object): Promise<T
   }
 }
 
+// Exact-row variant for the gated AI workflow. The update predicates enforce
+// readiness and the claim lock atomically; no other queued row can take its place.
+export async function claimAiPrePublish(
+  db: SupabaseClient, id: number, phase: 'render' | 'publish',
+): Promise<PrePublishRow[]> {
+  const now = new Date();
+  const expiry = new Date(+now - 30 * 60_000).toISOString();
+  const query = db.from('pre_publish').update({ claimed_at: now.toISOString(), claim_id: crypto.randomUUID() })
+    .eq('id', id).eq('channel', 'ai').eq('published', false).lt('attempt_count', 5)
+    .or(`claimed_at.is.null,claimed_at.lt.${expiry}`);
+  const { data, error } = await (phase === 'render'
+    ? query.is('content_html', null)
+    : query.not('content_html', 'is', null)).select('*');
+  if (error) throw new Error(`claim AI ${phase} row ${id}: ${error.message}`);
+  return (data ?? []) as PrePublishRow[];
+}
+
 // ----- claim wrappers -----
 
 export const claim = {

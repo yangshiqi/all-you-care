@@ -11,16 +11,28 @@ jobs:
     secrets: inherit
   render:
     needs: merge
+    if: needs.merge.outputs.row_id != ''
     uses: ./.github/workflows/_pipeline.yml
-    with: { channel: ai, step: render }
+    with:
+      channel: ai
+      step: render
+      row_id: ${{ needs.merge.outputs.row_id }}
     secrets: inherit
   publish:
     needs: render
+    if: needs.render.outputs.row_id != ''
     uses: ./.github/workflows/_pipeline.yml
-    with: { channel: ai, step: publish }
+    with:
+      channel: ai
+      step: publish
+      row_id: ${{ needs.render.outputs.row_id }}
     secrets: inherit
   deliver:
     needs: publish
+    if: needs.publish.outputs.row_id != ''
     uses: ./.github/workflows/_pipeline.yml
-    with: { channel: ai, step: deliver }
+    with:
+      channel: ai
+      step: deliver
+      row_id: ${{ needs.publish.outputs.row_id }}
     secrets: inherit

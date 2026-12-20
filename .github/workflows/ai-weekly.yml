@@ -11,15 +11,20 @@ jobs:
     secrets: inherit
   publish:
     needs: weekly
+    if: needs.weekly.outputs.row_id != ''
     uses: ./.github/workflows/_pipeline.yml
-    with: { channel: ai, step: publish }
+    with:
+      channel: ai
+      step: publish
+      row_id: ${{ needs.weekly.outputs.row_id }}
     secrets: inherit
-  # Email the weekly digest to the same subscriber list as the daily issue.
-  # The deliver step claims the newest undelivered zh_CN issue published *today*
-  # (CST); on Sunday that's this weekly (no daily runs Sun), so it goes to the
-  # same Brevo campaign (#6, type=ai) the daily uses.
+  # Send only the issue produced by this run, never another pending daily.
   deliver:
     needs: publish
+    if: needs.publish.outputs.row_id != ''
     uses: ./.github/workflows/_pipeline.yml
-    with: { channel: ai, step: deliver }
+    with:
+      channel: ai
+      step: deliver
+      row_id: ${{ needs.publish.outputs.row_id }}
     secrets: inherit

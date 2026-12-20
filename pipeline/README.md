@@ -255,3 +255,9 @@ From the design doc (full version linked above):
 ## License
 
 [AGPL-3.0-or-later](../LICENSE). Forking to run your own channel (finance / sports / any vertical daily) is totally fine; if you serve a modified version publicly you'll need to publish the changes under AGPL too. Commercial licensing available on request.
+
+### AI daily/weekly editorial admission
+
+The AI daily gate traces scored events to stored RSS article records and separates event date, source publication time, and collection time. It requires a verbatim excerpt with a complete event date and a second review of the dated action; headline, summary and top picks use admitted facts only. The weekly digest only uses new-format receipts and the events' dates, never the date on a legacy daily issue. Unverifiable candidates can reduce coverage and an empty admission holds the issue. Before enabling this on the live workflow, replay representative, sanitized historical inputs offline to audit false holds and model latency. Do not use the live pipeline's dry-run as a fixture runner.
+
+The AI workflow passes only the exact row produced by the preceding step. An operator retry of AI delivery must supply a same-day verified issue ID (`--row-id` or the manual workflow input). Snow and infra claim behavior is unchanged.

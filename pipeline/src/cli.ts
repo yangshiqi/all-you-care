@@ -3,7 +3,7 @@
 //   或 npm run cli -- <channel> <step> [...]   ← 注意必须有那个 `--`，否则 flag 会被 npm 吃掉
 
 // Auto-load pipeline/.env.local (no dep). In CI, the file doesn't exist; env comes from Secrets.
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 {
@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { createLogger } from './lib/log.js';
 import { createDb, type Channel } from './lib/db.js';
 import { loadChannel, channelDir } from './channels/load.js';
+import { positiveRowId } from './lib/freshness.js';
 import type { ChannelConfig } from './channels/types.js';
 
 const KNOWN_CHANNELS: readonly Channel[] = ['ai', 'snow', 'infra'];
@@ -38,6 +39,7 @@ interface ParsedArgs {
   step: string;
   dryRun: boolean;
   limit?: number;
+  rowId?: number;
   verbose: boolean;
 }
 
@@ -70,6 +72,7 @@ export interface StepContext {
   now: Date;
   dryRun: boolean;
   limit?: number;
+  rowId?: number;
 }
 
 export interface StepResult {
@@ -77,6 +80,7 @@ export interface StepResult {
   skipped: number;
   failed: number;
   notes?: string;
+  rowId?: number;
 }
 
 type StepModule = { run: (ctx: StepContext) => Promise<StepResult> };
@@ -120,6 +124,7 @@ async function main() {
       log,
       now: new Date(),
       dryRun: args.dryRun,
+      rowId: args.rowId,
       ...(args.limit !== undefined ? { limit: args.limit } : {}),
     });
     log.info({
@@ -129,6 +134,9 @@ async function main() {
     }, 'step end');
     if (result.failed > 0 && result.processed === 0) {
       process.exit(1);
+    }
+    if (process.env.GITHUB_OUTPUT && result.rowId && !args.dryRun) {
+      appendFileSync(process.env.GITHUB_OUTPUT, `row_id=${result.rowId}\n`);
     }
     process.exit(0);
   } catch (e) {

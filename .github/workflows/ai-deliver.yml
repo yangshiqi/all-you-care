@@ -1,9 +1,17 @@
 name: ai · deliver
 on:
-  workflow_dispatch: {}        # manual only; admin button uses /api/admin/deliver
+  workflow_dispatch:
+    inputs:
+      issue_id:
+        description: 'Exact published AI issue ID with a freshness receipt'
+        required: true
+        type: string
 
 jobs:
   deliver:
     uses: ./.github/workflows/_pipeline.yml
-    with: { channel: ai, step: deliver }
+    with:
+      channel: ai
+      step: deliver
+      row_id: ${{ inputs.issue_id }}
     secrets: inherit

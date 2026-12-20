@@ -6,32 +6,47 @@
 
 import type { StepContext, StepResult } from '../cli.js';
 import type { IssueRow } from '../lib/db.js';
+import { readFreshness } from '../lib/freshness.js';
 import { todayCst } from '../lib/time.js';
 
 export async function run(ctx: StepContext): Promise<StepResult> {
   const { channel, db, log, dryRun, now } = ctx;
   const today = todayCst(now);
 
+  if (channel.name === 'ai') {
+    if (!ctx.rowId) return { processed: 0, skipped: 1, failed: 0, notes: 'no published AI issue ID' };
+    const { data: issue, error: issueError } = await db.from('issues').select('pre_publish_id')
+      .eq('id', ctx.rowId).eq('channel', 'ai').maybeSingle();
+    if (issueError) throw new Error(issueError.message);
+    if (!issue?.pre_publish_id) return { processed: 0, skipped: 1, failed: 0, notes: 'no AI issue provenance' };
+    const { data: pp, error: ppError } = await db.from('pre_publish').select('content_md')
+      .eq('id', issue.pre_publish_id).eq('channel', 'ai').eq('published', true).maybeSingle();
+    if (ppError) throw new Error(ppError.message);
+    if (!pp || !readFreshness(pp.content_md)) {
+      return { processed: 0, skipped: 1, failed: 0, notes: 'AI issue lacks a valid freshness receipt' };
+    }
+  }
   // CLAIM: 5-min delivering_at lock, restricted to issues published today (CST).
   // lang=zh_CN: the downstream Brevo route at /api/send-latest-ai-news only
   // dispatches zh_CN issues; claiming any other lang would mismatch.
   const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
-  const { data: claimedRows, error: claimErr } = await db.from('issues')
+  const query = db.from('issues')
     .update({ delivering_at: new Date().toISOString() } as never)
     .eq('channel', channel.name)
     .eq('lang', 'zh_CN')
     .eq('delivered', false)
     .gte('published_at', today.isoStart)
     .or(`delivering_at.is.null,delivering_at.lt.${fiveMinAgo}`)
-    .order('published_at', { ascending: false })
-    .limit(1)
-    .select('*');
+  const scoped = channel.name === 'ai' ? query.eq('id', ctx.rowId!) : query;
+  const { data: claimedRows, error: claimErr } = await scoped
+    .order('published_at', { ascending: false }).limit(1).select('*');
   if (claimErr) {
     log.error({ event: 'deliver_claim_fail', err: claimErr.message }, '');
     return { processed: 0, skipped: 0, failed: 1, notes: claimErr.message };
   }
   const issue = (claimedRows as IssueRow[] | null)?.[0];
   if (!issue) {
+    if (channel.name === 'ai') return { processed: 0, skipped: 1, failed: 0, notes: 'pinned AI issue not eligible for delivery' };
     // Observability: did we skip because no issue was published today, or
     // because there was a stale undelivered one we're now refusing to send?
     const { data: stale } = await db.from('issues')
