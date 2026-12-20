@@ -1,5 +1,5 @@
 // pipeline/src/cli.ts
-// Usage: tsx src/cli.ts <channel> <step> [--dry-run] [--limit N] [--verbose]
+// Usage: tsx src/cli.ts <channel> <step> [--dry-run] [--limit N] [--row-id ID] [--verbose]
 //   或 npm run cli -- <channel> <step> [...]   ← 注意必须有那个 `--`，否则 flag 会被 npm 吃掉
 
 // Auto-load pipeline/.env.local (no dep). In CI, the file doesn't exist; env comes from Secrets.
@@ -46,7 +46,7 @@ interface ParsedArgs {
 function parseArgs(argv: string[]): ParsedArgs {
   const args = argv.slice(2);
   if (args.length < 2) {
-    console.error('Usage: pipeline <channel> <step> [--dry-run] [--limit N] [--verbose]');
+    console.error('Usage: pipeline <channel> <step> [--dry-run] [--limit N] [--row-id ID] [--verbose]');
     process.exit(2);
   }
   const channel = args[0] as Channel;
@@ -61,7 +61,14 @@ function parseArgs(argv: string[]): ParsedArgs {
   let limit: number | undefined;
   const li = rest.indexOf('--limit');
   if (li >= 0 && rest[li + 1]) limit = Number(rest[li + 1]);
-  return { channel, step, dryRun, ...(limit !== undefined ? { limit } : {}), verbose };
+  const rowFlags = rest.filter(arg => arg === '--row-id' || arg.startsWith('--row-id='));
+  const ri = rest.indexOf('--row-id');
+  const rowId = ri < 0 ? undefined : positiveRowId(rest[ri + 1]);
+  if (rowFlags.length > 1 || (rowFlags.length === 1 && rowId === undefined)) {
+    console.error('--row-id requires one positive, safe integer: --row-id ID');
+    process.exit(2);
+  }
+  return { channel, step, dryRun, ...(limit !== undefined ? { limit } : {}), rowId, verbose };
 }
 
 export interface StepContext {

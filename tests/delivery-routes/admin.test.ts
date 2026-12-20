@@ -31,7 +31,7 @@ function context(content_md: string) {
 }
 
 describe('AI admin send', () => {
-  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date('2026-12-19T02:00:00Z')); calls.mockClear(); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-12-19T02:00:00Z')); calls.mockClear(); });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
   it('rejects an issue without provenance before locking or sending', async () => {
@@ -68,7 +68,7 @@ describe('AI admin send', () => {
 describe('AI transport entry point', () => {
   it('rejects an unadmitted issue before looking up subscribers', async () => {
     const { GET } = await import('../../src/app/api/send-latest-ai-news/route');
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-19T02:00:00Z'));
     for (const name of ['BREVO_API_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY',
       'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']) vi.stubEnv(name, 'test-only');
@@ -85,5 +85,55 @@ describe('AI transport entry point', () => {
     } finally {
       log.mockRestore(); err.mockRestore(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('AI transport status contract with older callers', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-19T02:00:00Z'));
+    for (const name of ['BREVO_API_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+      'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'BREVO_SENDER_EMAIL']) vi.stubEnv(name, 'fixture-only');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    client.mockClear();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals();
+  });
+  async function invoke(search: string) {
+    const { GET } = await import('../../src/app/api/send-latest-ai-news/route');
+    return GET({ nextUrl: new URL(`https://example.invalid/?${search}`), method: 'GET' } as never);
+  }
+  it.each(['', 'type=ai', 'type=ai&issue_id=0'])('rejects an ambiguous or unpinned request (%s) without a send', async text => {
+    const fetcher = vi.fn(); vi.stubGlobal('fetch', fetcher);
+    const response = await invoke(text);
+    expect(response.status).toBe(400);
+    expect(response.ok).toBe(false);
+    expect(client).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it('returns non-2xx when the new transport is missing verification configuration', async () => {
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', '');
+    const fetcher = vi.fn(); vi.stubGlobal('fetch', fetcher);
+    const response = await invoke('type=ai&issue_id=73');
+    expect(response.ok).toBe(false);
+    expect((await response.json()).success).toBe(false);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it.each([[false, 502, 0], [true, 200, 1]])('only acknowledges a successful provider send (%s)', async (sent, status, count) => {
+    const q = { select: () => q, eq: () => q, gte: () => q,
+      maybeSingle: async () => ({ data: { ...current, title: 'fixture', content_html: '<p>fixture</p>' } }) };
+    const r = { eq: () => r, maybeSingle: async () => ({ data: { content_md: receipt } }) };
+    client.mockReturnValue({ from: (table: string) => table === 'issues' ? q : { select: () => r } });
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ recipients: { lists: [1] } }))
+      .mockResolvedValueOnce(Response.json({ contacts: [{ email: 'fixture@example.invalid' }] }))
+      .mockResolvedValueOnce(Response.json(sent ? { messageId: 'stub' } : { message: 'failed' }, { status: sent ? 201 : 400 }));
+    vi.stubGlobal('fetch', fetcher);
+    const response = await invoke('type=ai&issue_id=73');
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({ success: sent, results: [{ mode: 'ai', successCount: count }] });
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 });

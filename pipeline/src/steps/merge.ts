@@ -1,13 +1,13 @@
 // pipeline/src/steps/merge.ts
 import type { StepContext, StepResult } from '../cli.js';
 import { resolveLlm } from '../channels/types.js';
-import { claim, commit, markFailed } from '../lib/db.js';
+import { claim, claimRecentAiMerge, commit, finishAiMergeClaim, markFailed } from '../lib/db.js';
 import { callLlm } from '../lib/llm.js';
 import { loadPrompt } from '../lib/prompt.js';
 import { pickCoverImage } from '../lib/coverImage.js';
 import { todayCst } from '../lib/time.js';
 import type { ScoredDraftRow } from '../lib/db.js';
-import { daysBefore, eventKey, issueEditorial, readFreshness } from '../lib/freshness.js';
+import { blocksAiPeriod, daysBefore, eventKey, evidenceKey, issueEditorial, readFreshness } from '../lib/freshness.js';
 import { admitDailyClaims } from '../lib/freshnessEvidence.js';
 import { trackUsage } from '../lib/usage.js';
 import { runInfraMerge } from './infraMerge.js';
@@ -27,7 +27,7 @@ interface LegacyMergeOutput {
 
 // This step is the only producer of AI daily editorial receipts. Do not feed
 // unverified events or old titles into a free-text headline generator.
-async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[]): Promise<number | undefined> {
+async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedRows: Set<number>): Promise<number | undefined> {
   const { channel, db, log, now, dryRun } = ctx;
   const today = todayCst(now);
   if (dryRun) return undefined;
@@ -39,8 +39,9 @@ async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[]): Promise<
     .select('content_md').eq('channel', 'ai').eq('published', true).eq('issue_type', 'daily')
     .gte('created_at', `${start}T00:00:00+08:00`);
   if (error) throw new Error(`freshness history: ${error.message}`);
-  const previous = new Set((recent ?? []).flatMap(r => readFreshness(r.content_md)?.claims ?? []).map(eventKey));
-  const claims = await admitDailyClaims(ctx, claimed, start, today.date, previous);
+  const previous = (recent ?? []).flatMap(r => readFreshness(r.content_md)?.claims ?? []);
+  const claims = await admitDailyClaims(ctx, claimed, start, today.date,
+    new Set(previous.map(eventKey)), new Set(previous.map(evidenceKey)), acceptedRows);
   if (!claims.length) {
     log.warn({ event: 'freshness_hold', start, end: today.date }, 'no verified new AI facts; issue held');
     return undefined;
@@ -67,7 +68,7 @@ async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[]): Promise<
   };
   const id = await commit.merge(db, channel.name, {
     title, summary, contentMd: JSON.stringify(finalPayload), tags: [],
-    coverImage: cover.url, sourceScoredIds: claimed.map(c => c.id),
+    coverImage: cover.url, sourceScoredIds: [...acceptedRows],
   });
   log.info({ event: 'merge_ok', pre_publish_id: id, title, top_picks: top.length, approved_claims: claims.length }, '');
   return id;
@@ -141,6 +142,50 @@ async function runLegacyMerge(
   );
 }
 
+const MERGE_BATCH_SIZE = 50;
+const MAX_AI_BATCHES = 5;
+
+async function scanAiMerge(ctx: StepContext): Promise<StepResult> {
+  const { db, log } = ctx;
+  if (ctx.dryRun) return { processed: 0, skipped: 0, failed: 0, notes: 'dry-run' };
+  const deferred: ScoredDraftRow[] = [];
+  let active: ScoredDraftRow[] = [];
+  try {
+    for (let i = 0; i < MAX_AI_BATCHES; i++) {
+      active = await claimRecentAiMerge(db, MERGE_BATCH_SIZE);
+      if (!active.length) break;
+      const accepted = new Set<number>();
+      const rowId = await runAiMerge(ctx, active, accepted);
+      if (rowId) {
+        deferred.push(...active.filter(row => !accepted.has(row.id)));
+        return { processed: accepted.size, skipped: deferred.length, failed: 0, rowId };
+      }
+      // Keep claims while scanning; otherwise the next query reclaims the same oldest rows.
+      deferred.push(...active);
+      active = [];
+    }
+    return { processed: 0, skipped: deferred.length, failed: 0,
+      notes: deferred.length ? 'freshness_hold' : 'nothing to merge' };
+  } catch (e) {
+    const msg = (e as Error).message;
+    log.error({ event: 'merge_fail', err: msg }, 'AI merge failed');
+    const results = await Promise.allSettled(active.map(row => finishAiMergeClaim(db, row, msg)));
+    for (const result of results) {
+      if (result.status === 'rejected') log.warn({ event: 'merge_retry_release_failed', err: String(result.reason) }, 'claim will expire');
+    }
+    // A failed claim query (before acquiring any row) is still an operational failure.
+    return { processed: 0, skipped: deferred.length, failed: Math.max(active.length, 1), notes: msg };
+  } finally {
+    // An editorial hold is not a provider/database failure and cannot exhaust retries.
+    for (let i = 0; i < deferred.length; i += 10) {
+      const results = await Promise.allSettled(deferred.slice(i, i + 10).map(row => finishAiMergeClaim(db, row)));
+      for (const result of results) {
+        if (result.status === 'rejected') log.warn({ event: 'editorial_release_failed', err: String(result.reason) }, 'claim will expire');
+      }
+    }
+  }
+}
+
 // ----- entrypoint ----------------------------------------------------------
 
 export async function run(ctx: StepContext): Promise<StepResult> {
@@ -152,13 +197,17 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   // cron silently builds a duplicate same-day issue from whatever scored_drafts
   // arrived in between (this is how issues 29 and pp 12 happened historically).
   // An admitted AI row must be resumed explicitly by ID; do not delete it to recover.
-  const { data: existing } = await db.from('pre_publish')
-    .select('id, title, created_at')
+  const existingQuery = db.from('pre_publish')
+    .select('id, title, created_at, content_md, published, claimed_at')
     .eq('channel', channel.name)
     .gte('created_at', today.isoStart)
-    .order('created_at', { ascending: false })
-    .limit(1);
-  const existingRow = (existing as { id: number; title: string; created_at: string }[] | null)?.[0];
+    .order('created_at', { ascending: false });
+  const { data: existing, error } = await (channel.name === 'ai'
+    ? existingQuery.eq('issue_type', 'daily')
+    : existingQuery.limit(1));
+  if (error) throw new Error(`merge period lookup: ${error.message}`);
+  // A receipt-less, unpublished, unclaimed legacy row remains intact but cannot reserve a new AI issue.
+  const existingRow = channel.name === 'ai' ? existing?.find(row => blocksAiPeriod(row, now)) : existing?.[0];
   if (existingRow) {
     log.info({
       event: 'merge_skip_today_exists',
@@ -183,7 +232,9 @@ export async function run(ctx: StepContext): Promise<StepResult> {
     return { processed, skipped: 0, failed, notes: 'infra' };
   }
 
-  const claimed = await claim.forMerge(db, channel.name, 50);
+  if (channel.name === 'ai') return scanAiMerge(ctx);
+
+  const claimed = await claim.forMerge(db, channel.name, MERGE_BATCH_SIZE);
   if (claimed.length === 0) {
     return { processed: 0, skipped: 0, failed: 0, notes: 'nothing to merge' };
   }
@@ -194,19 +245,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   let processed = 0;
   let failed = 0;
   try {
-    if (channel.name === 'ai') {
-      const rowId = await runAiMerge(ctx, claimed);
-      if (!rowId) {
-        // The next scheduled run can retry newly enriched source material, but
-        // this run emits no row ID, so nothing can be rendered or sent.
-        const reason = ctx.dryRun ? 'dry_run_release' : 'freshness_hold';
-        for (const id of claimedIds) await markFailed.scoredDraft(db, id, reason);
-        return { processed: 0, skipped: claimedIds.length, failed: 0, notes: reason };
-      }
-      return { processed: claimedIds.length, skipped: 0, failed: 0, rowId };
-    } else {
-      await runLegacyMerge(ctx, claimedContents, claimedIds);
-    }
+    await runLegacyMerge(ctx, claimedContents, claimedIds);
     processed = claimedIds.length;
   } catch (e) {
     failed = claimedIds.length;

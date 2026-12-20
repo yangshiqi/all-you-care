@@ -4,7 +4,7 @@
 
 import type { StepContext, StepResult } from '../cli.js';
 import { pickCoverImage } from '../lib/coverImage.js';
-import { issueEditorial, weeklyFreshClaims } from '../lib/freshness.js';
+import { blocksAiPeriod, issueEditorial, weeklyFreshClaims } from '../lib/freshness.js';
 
 type Persona = 'creator' | 'engineer' | 'investor';
 
@@ -337,13 +337,13 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   log.info({ event: 'weekly_range', weekStart: weekStartStr, weekEnd: weekEndStr, slug: weekSlug }, '');
 
   // Idempotency: skip if this week's digest already exists.
-  const { data: existing } = await db.from('pre_publish')
-    .select('id, title')
+  const { data: existing, error: existingError } = await db.from('pre_publish')
+    .select('id, title, content_md, published, claimed_at')
     .eq('channel', channel.name)
     .eq('issue_type', 'weekly')
-    .gte('created_at', isoWeekStart)
-    .limit(1);
-  const existingRow = existing?.[0] as { id: number; title: string } | undefined;
+    .gte('created_at', isoWeekStart);
+  if (existingError) throw new Error(`weekly period lookup: ${existingError.message}`);
+  const existingRow = existing?.find(row => blocksAiPeriod(row, now));
   if (existingRow) {
     log.info({ event: 'weekly_skip_exists', id: existingRow.id, title: existingRow.title }, 'weekly already exists');
     return { processed: 0, skipped: 0, failed: 0, notes: `weekly already exists as pre_publish ${existingRow.id}` };

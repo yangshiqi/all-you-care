@@ -17,6 +17,8 @@ function plain(s: string): string {
 
 export async function admitDailyClaims(
   ctx: StepContext, scored: ScoredDraftRow[], start: string, end: string, previous: ReadonlySet<string>,
+  previousEvidence: ReadonlySet<string> = new Set(),
+  acceptedRows?: Set<number>,
 ): Promise<FreshClaim[]> {
   const { db, channel, log } = ctx;
   const { data: drafts, error: draftError } = await db.from('drafts').select('id, source_item_ids')
@@ -44,6 +46,7 @@ export async function admitDailyClaims(
     urls.set(row.id, new Set([url, sourceUrl(row.link)].filter((u): u is string => !!u)));
   }
   type Candidate = FreshCandidate & { title: string; description: string };
+  const rowByCandidate = new Map<number, number>();
   const candidates: Candidate[] = [];
   const seen = new Set<string>();
   for (const row of scored) {
@@ -56,6 +59,7 @@ export async function admitDailyClaims(
       const key = JSON.stringify([e.title, e.description, [...sourceIds].sort()]);
       if (seen.has(key)) continue;
       seen.add(key);
+      rowByCandidate.set(candidates.length + 1, row.id);
       candidates.push({ id: candidates.length + 1, title: e.title.slice(0, 160),
         description: e.description.slice(0, 300), score: e.score, sourceIds });
     }
@@ -113,7 +117,11 @@ persona 可选 creator、engineer、investor、null。没有符合条件则 prop
     }
     proposed.push(...checked);
   }
-  const result = selectFreshClaims(proposed, approvals, previous);
+  const result = selectFreshClaims(proposed, approvals, previous, previousEvidence);
+  for (const claim of result) {
+    const rowId = rowByCandidate.get(claim.candidateId);
+    if (rowId !== undefined) acceptedRows?.add(rowId);
+  }
   log.info({ event: 'freshness_admission', eligible_candidates: pool.length, candidates: candidates.length,
     backed_proposals: proposed.length, approved_claims: result.length }, '');
   return result;

@@ -103,7 +103,7 @@ NEXT_PUBLIC_SITE_URL=https://snapallx.com
 |---|---|
 | `POST /api/subscribe` | HubSpot subscribe |
 | `POST /api/send-campaign-email` | Admin broadcast |
-| `POST /api/send-latest-ai-news` | Send today's issue to subscribers |
+| `GET/POST /api/send-latest-ai-news` | Internal delivery transport; requires explicit `type=ai\|snow`. AI also requires an exact, already claimed `issue_id`; initiate through the dashboard or workflow. |
 | `GET  /api/check-email-status` | Delivery status polling |
 | `* /api/admin/*` | Admin ops (trigger deliver, pin issue, etc.) |
 

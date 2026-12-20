@@ -103,7 +103,7 @@ NEXT_PUBLIC_SITE_URL=https://snapallx.com
 |---|---|
 | `POST /api/subscribe` | HubSpot 订阅 |
 | `POST /api/send-campaign-email` | 后台广播 |
-| `POST /api/send-latest-ai-news` | 给订阅者发当期日报 |
+| `GET/POST /api/send-latest-ai-news` | 内部发信接口，必须明确指定 `type=ai\|snow`；AI 须传入已经认领的 `issue_id`，请通过后台或工作流发起。 |
 | `GET  /api/check-email-status` | 投递状态轮询 |
 | `* /api/admin/*` | 后台操作（手动触发 deliver、置顶 issue 等）|
 

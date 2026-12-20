@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  daysBefore, eventKey, issueEditorial, positiveRowId, readFreshness, selectFreshClaims,
+  blocksAiPeriod, daysBefore, eventKey, evidenceKey, issueEditorial, positiveRowId, readFreshness, selectFreshClaims,
   validateProposal, weeklyFreshClaims, type EvidenceSource, type FreshCandidate, type FreshClaim, type Proposal,
 } from '../../src/lib/freshness.js';
 
@@ -93,4 +93,20 @@ describe('evidence-bound AI editorial admission', () => {
     expect(positiveRowId('270')).toBe(270);
     expect(daysBefore('2027-01-01', 2)).toBe('2026-12-30');
   });
+});
+
+it('recognizes the same dated source evidence across issues even when model aliases change', () => {
+  const first = admit(newUpdate)!;
+  const alias = { ...first, topic: 'hf-news', stage: 'restated' };
+  const next = { ...alias, eventDate: '2026-12-18', evidence: 'A separate follow-up on December 18, 2026.' };
+  expect(selectFreshClaims([alias, next], [0, 1], new Set([eventKey(first)]), new Set([evidenceKey(first)]))).toEqual([next]);
+});
+
+it('does not reserve a new period for an unpublished legacy row, but retains valid receipts and active claims', () => {
+  const now = new Date('2026-12-18T01:00:00Z');
+  const legacy = { content_md: '{"title":"legacy"}', published: false, claimed_at: null };
+  expect(blocksAiPeriod(legacy, now)).toBe(false);
+  expect(blocksAiPeriod({ ...legacy, published: true }, now)).toBe(true);
+  expect(blocksAiPeriod({ ...legacy, claimed_at: '2026-12-18T00:55:00Z' }, now)).toBe(true);
+  expect(blocksAiPeriod({ ...legacy, content_md: receipt(admit(newUpdate)!) }, now)).toBe(true);
 });

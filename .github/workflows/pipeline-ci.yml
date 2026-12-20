@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - 'pipeline/**'
+      - 'tests/delivery-routes/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'supabase/migrations/**'
       - 'src/app/api/admin/deliver/**'
       - 'src/app/api/send-latest-ai-news/**'
       - '.github/workflows/_pipeline.yml'

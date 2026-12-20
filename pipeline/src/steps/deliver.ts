@@ -1,6 +1,6 @@
 // pipeline/src/steps/deliver.ts
 // Triggered by CLI or workflow_dispatch (admin button uses /api/admin/deliver, not this).
-// `pipeline ai deliver` defaults to "newest undelivered issue **from today (CST)**".
+// AI requires an exact, admitted issue ID from today (CST).
 // Stale unsent issues are intentionally skipped — we don't want yesterday's
 // digest landing in subscriber inboxes the day after.
 

@@ -97,21 +97,30 @@ export function validateProposal(
 
 export const eventKey = (claim: FreshClaim): string => `${claim.topic}:${claim.stage}:${claim.eventDate}`;
 
+export const evidenceKey = (claim: FreshClaim): string =>
+  JSON.stringify([claim.eventDate, sourceUrl(claim.sourceUrl), norm(claim.evidence)]);
+
+export function blocksAiPeriod(row: { published: boolean; claimed_at: string | null; content_md: string }, now: Date): boolean {
+  return row.published !== false || !!readFreshness(row.content_md) ||
+    (row.claimed_at !== null && Date.parse(row.claimed_at) >= now.getTime() - 30 * 60_000);
+}
+
 export function selectFreshClaims(
   proposed: readonly FreshClaim[], approvedIndexes: unknown, alreadyPublished: ReadonlySet<string>,
+  publishedEvidence: ReadonlySet<string> = new Set(),
 ): FreshClaim[] {
   if (!Array.isArray(approvedIndexes)) return [];
   const approved = new Set(approvedIndexes.filter((n): n is number => Number.isSafeInteger(n) && n >= 0 && n < proposed.length));
   const seen = new Set(alreadyPublished);
-  const seenEvidence = new Set<string>();
+  const seenEvidence = new Set(publishedEvidence);
   return proposed.filter((_c, i) => approved.has(i))
     .sort((a, b) => b.score - a.score || b.eventDate.localeCompare(a.eventDate))
     .filter(c => {
       const key = eventKey(c);
-      const evidenceKey = `${c.sourceUrl}\n${c.evidence}`;
-      if (seen.has(key) || seenEvidence.has(evidenceKey)) return false;
+      const fingerprint = evidenceKey(c);
+      if (seen.has(key) || seenEvidence.has(fingerprint)) return false;
       seen.add(key);
-      seenEvidence.add(evidenceKey);
+      seenEvidence.add(fingerprint);
       return true;
     });
 }

@@ -42,7 +42,7 @@ describe('persisted draft recovered by exact ID, not by running the whole chain 
     const row = { id: 72, title: 'Already admitted', created_at: '2026-12-19T00:30:00Z' };
     const write = vi.fn();
     const q = { select: () => q, eq: () => q, gte: () => q, order: () => q,
-      limit: async () => ({ data: [row] }), update: write, insert: write };
+      limit: async () => ({ data: [row] }), then: (resolve: any) => resolve({ data: [row] }), update: write, insert: write };
     const rpc = vi.fn();
     const log = { info: vi.fn(), warn: vi.fn() };
     const ctx = { channel: { name: 'ai' }, db: { from: () => q, rpc }, log,
