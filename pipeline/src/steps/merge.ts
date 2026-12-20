@@ -27,7 +27,7 @@ interface LegacyMergeOutput {
 
 // This step is the only producer of AI daily editorial receipts. Do not feed
 // unverified events or old titles into a free-text headline generator.
-async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedRows: Set<number>): Promise<number | undefined> {
+async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedRows: Set<number>, nextOffsets: Map<number, number>): Promise<number | undefined> {
   const { channel, db, log, now, dryRun } = ctx;
   const today = todayCst(now);
   if (dryRun) return undefined;
@@ -41,7 +41,7 @@ async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedR
   if (error) throw new Error(`freshness history: ${error.message}`);
   const previous = (recent ?? []).flatMap(r => readFreshness(r.content_md)?.claims ?? []);
   const claims = await admitDailyClaims(ctx, claimed, start, today.date,
-    new Set(previous.map(eventKey)), new Set(previous.map(evidenceKey)), acceptedRows);
+    new Set(previous.map(eventKey)), new Set(previous.map(evidenceKey)), acceptedRows, nextOffsets);
   if (!claims.length) {
     log.warn({ event: 'freshness_hold', start, end: today.date }, 'no verified new AI facts; issue held');
     return undefined;
@@ -149,13 +149,14 @@ async function scanAiMerge(ctx: StepContext): Promise<StepResult> {
   const { db, log } = ctx;
   if (ctx.dryRun) return { processed: 0, skipped: 0, failed: 0, notes: 'dry-run' };
   const deferred: ScoredDraftRow[] = [];
+  const nextOffsets = new Map<number, number>();
   let active: ScoredDraftRow[] = [];
   try {
     for (let i = 0; i < MAX_AI_BATCHES; i++) {
       active = await claimRecentAiMerge(db, MERGE_BATCH_SIZE);
       if (!active.length) break;
       const accepted = new Set<number>();
-      const rowId = await runAiMerge(ctx, active, accepted);
+      const rowId = await runAiMerge(ctx, active, accepted, nextOffsets);
       if (rowId) {
         deferred.push(...active.filter(row => !accepted.has(row.id)));
         return { processed: accepted.size, skipped: deferred.length, failed: 0, rowId };
@@ -178,7 +179,7 @@ async function scanAiMerge(ctx: StepContext): Promise<StepResult> {
   } finally {
     // An editorial hold is not a provider/database failure and cannot exhaust retries.
     for (let i = 0; i < deferred.length; i += 10) {
-      const results = await Promise.allSettled(deferred.slice(i, i + 10).map(row => finishAiMergeClaim(db, row)));
+      const results = await Promise.allSettled(deferred.slice(i, i + 10).map(row => finishAiMergeClaim(db, row, undefined, nextOffsets.get(row.id))));
       for (const result of results) {
         if (result.status === 'rejected') log.warn({ event: 'editorial_release_failed', err: String(result.reason) }, 'claim will expire');
       }

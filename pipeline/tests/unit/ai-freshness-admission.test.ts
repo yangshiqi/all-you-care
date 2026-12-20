@@ -64,3 +64,49 @@ describe('article-to-editorial gate with offline provider and database fixtures'
     expect(llm).not.toHaveBeenCalled();
   });
 });
+
+
+it('processes candidate 41 in a separately bounded extract batch', async () => {
+  llm.mockReset();
+  for (let i = 0; i < 4; i++) llm.mockResolvedValueOnce(response({ proposals: [] }));
+  llm.mockResolvedValueOnce(response({ proposals: [{ ...proposal, candidateId: 41 }] }))
+    .mockResolvedValueOnce(response({ approved: [0] }));
+  const many = Array.from({ length: 41 }, (_, i) => ({
+    ...inputs[0],
+    id: i + 1,
+    content: `#### Candidate ${i + 1}\n**链接**: ${url}\n**热度**: 9`,
+  })) as ScoredDraftRow[];
+  const result = await admitDailyClaims(context(), many, '2026-12-17', '2026-12-18', new Set());
+  expect(result.map(x => x.candidateId)).toEqual([41]);
+  expect(llm).toHaveBeenCalledTimes(6);
+  expect(llm.mock.calls.slice(0, 5).map(([arg]) => JSON.parse(arg.prompt.split('数据：').at(-1)).candidates.length))
+    .toEqual([10, 10, 10, 10, 1]);
+});
+
+it('fails on malformed extract and review responses, but honors explicit empty arrays', async () => {
+  llm.mockReset().mockResolvedValueOnce(response({}));
+  await expect(run()).rejects.toThrow('invalid proposals array');
+  llm.mockReset().mockResolvedValueOnce(response({ proposals: [] }));
+  await expect(run()).resolves.toEqual([]);
+  llm.mockReset().mockResolvedValueOnce(response({ proposals: [proposal] })).mockResolvedValueOnce(response({}));
+  await expect(run()).rejects.toThrow('invalid approved array');
+  llm.mockReset().mockResolvedValueOnce(response({ proposals: [proposal] })).mockResolvedValueOnce(response({ approved: [] }));
+  await expect(run()).resolves.toEqual([]);
+});
+
+it('continues past the persistent cursor for an oversized scored row', async () => {
+  llm.mockReset();
+  const one = [{ ...inputs[0], content: Array.from({ length: 51 }, (_, i) =>
+    `#### Candidate ${i + 1}\n**链接**: ${url}\n**热度**: 9`).join('\n') }] as ScoredDraftRow[];
+  for (let i = 0; i < 5; i++) llm.mockResolvedValueOnce(response({ proposals: [] }));
+  const cursors = new Map<number, number>();
+  const submit = (rows: ScoredDraftRow[]) => admitDailyClaims(context(), rows,
+    '2026-12-17', '2026-12-18', new Set(), new Set(), new Set(), cursors);
+  await expect(submit(one)).resolves.toEqual([]);
+  expect(cursors.get(7)).toBe(50);
+  expect(llm).toHaveBeenCalledTimes(5);
+  llm.mockResolvedValueOnce(response({ proposals: [proposal] })).mockResolvedValueOnce(response({ approved: [0] }));
+  await expect(submit([{ ...one[0]!, editorial_candidate_offset: cursors.get(7) }])).resolves.toHaveLength(1);
+  expect(JSON.parse(llm.mock.calls[5]![0].prompt.split('数据：').at(-1)).candidates[0].title).toBe('Candidate 51');
+  expect(cursors.get(7)).toBe(0);
+});

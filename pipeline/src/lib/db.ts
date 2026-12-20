@@ -42,6 +42,7 @@ export interface ScoredDraftRow {
   draft_id: number;
   content: string;
   merged: boolean;
+  editorial_candidate_offset?: number;
   claim_id: string | null;
   published: boolean;
   attempt_count: number;
@@ -176,16 +177,15 @@ export const claim = {
     rpc<PrePublishRow[]>(db, 'claim_for_publish', { p_channel: channel, p_limit: limit }),
 };
 
-// AI checks newly scored rows first so a large historical hold cannot hide
-// current material behind the bounded scan. Score time is queue priority only;
-// the editorial gate still uses the original evidence and actual event date.
+// Editorial holds rejoin the tail, so a bounded scan progresses across runs.
+// Queue time is not evidence of the event's date or editorial eligibility.
 export async function claimRecentAiMerge(db: SupabaseClient, limit: number): Promise<ScoredDraftRow[]> {
   const now = new Date();
   const expires = new Date(+now - 30 * 60_000).toISOString();
   const eligible = `claimed_at.is.null,claimed_at.lt.${expires}`;
   const { data: picks, error: readError } = await db.from('scored_drafts').select('id')
     .eq('channel', 'ai').eq('merged', false).lt('attempt_count', 5).or(eligible)
-    .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(limit);
+    .order('editorial_queue_at', { ascending: true }).order('id', { ascending: true }).limit(limit);
   if (readError) throw new Error(`select AI merge claims: ${readError.message}`);
   if (!picks?.length) return [];
   // Recheck eligibility at claim time so competing readers cannot take the same rows.
@@ -198,12 +198,13 @@ export async function claimRecentAiMerge(db: SupabaseClient, limit: number): Pro
 }
 
 // CAS on claim ownership: never unlock or charge a row re-claimed by another run.
-export async function finishAiMergeClaim(db: SupabaseClient, row: ScoredDraftRow, failure?: string): Promise<void> {
+export async function finishAiMergeClaim(db: SupabaseClient, row: ScoredDraftRow, failure?: string, candidateOffset?: number): Promise<void> {
   if (!row.claim_id) throw new Error(`missing merge claim token for scored draft ${row.id}`);
   const { error } = await db.from('scored_drafts')
     .update({
       claimed_at: null, claim_id: null,
-      ...(failure === undefined ? {} : { attempt_count: row.attempt_count + 1, last_error: failure.slice(0, 1000) }),
+      ...(failure === undefined ? { editorial_queue_at: new Date().toISOString(),
+        ...(candidateOffset === undefined ? {} : { editorial_candidate_offset: candidateOffset }) } : { attempt_count: row.attempt_count + 1, last_error: failure.slice(0, 1000) }),
     })
     .eq('id', row.id).eq('channel', 'ai').eq('merged', false).eq('claim_id', row.claim_id);
   if (error) throw new Error(`finish AI merge claim ${row.id}: ${error.message}`);

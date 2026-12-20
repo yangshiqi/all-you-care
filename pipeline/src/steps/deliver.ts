@@ -100,15 +100,9 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   try {
     const resp = await fetch(targetUrl, { method: 'GET', signal: AbortSignal.timeout(30_000) });
     const bodyText = await resp.text();
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${bodyText.slice(0, 200)}`);
 
-    // Parse the route's JSON body. Shape (see
-    // src/app/api/send-latest-ai-news/route.ts):
-    //   { success, results: [{ mode, success, error?, successCount?, failedCount?, ... }] }
-    // The route returns HTTP 207 (Multi-Status, technically still 2xx and thus
-    // resp.ok === true) when ANY mode fails — including the case where Brevo
-    // 401's the recipient-list query and zero emails get sent. Checking only
-    // resp.ok used to silently mark issues delivered=true in that scenario.
+    // Preserve valid per-mode diagnostics even on non-2xx responses. HTTP
+    // errors must still fail delivery, whatever the provider body claims.
     let modeError: string | null = null;
     let bodySuccess = true;
     try {
@@ -119,11 +113,11 @@ export async function run(ctx: StepContext): Promise<StepResult> {
       if (Array.isArray(results)) {
         const ours = results.find(
           (r) => typeof r === 'object' && r !== null && (r as { mode?: unknown }).mode === channel.name,
-        ) ?? results[0];
+        ) ?? (channel.name === 'ai' ? undefined : results[0]);
         if (ours && typeof ours === 'object') {
           const r = ours as { success?: unknown; error?: unknown; successCount?: unknown; failedCount?: unknown };
-          if (typeof r.successCount === 'number') successCount = r.successCount;
-          if (typeof r.failedCount === 'number') failedCount = r.failedCount;
+          if (typeof r.successCount === 'number' && Number.isSafeInteger(r.successCount) && r.successCount >= 0) successCount = r.successCount;
+          if (typeof r.failedCount === 'number' && Number.isSafeInteger(r.failedCount) && r.failedCount >= 0) failedCount = r.failedCount;
           if (r.success === false) bodySuccess = false;
           if (typeof r.error === 'string') modeError = r.error;
         }
@@ -139,7 +133,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
       if (resp.status === 207) bodySuccess = false;
     }
 
-    if (!bodySuccess || (channel.name === 'ai' && !confirmedAiSend(parsedBody))) {
+    if (!resp.ok || !bodySuccess || (channel.name === 'ai' && !confirmedAiSend(parsedBody))) {
       throw new Error(
         `route reported failure (HTTP ${resp.status}): ${modeError ?? bodyText.slice(0, 200)}`,
       );

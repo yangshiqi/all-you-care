@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import type { StepContext } from '../../src/cli.js';
 import { run } from '../../src/steps/merge.js';
+import { claimRecentAiMerge, finishAiMergeClaim } from '../../src/lib/db.js';
 
 const mock = vi.hoisted(() => ({ admit: vi.fn(), cover: vi.fn() }));
 vi.mock('../../src/lib/freshnessEvidence.js', () => ({ admitDailyClaims: mock.admit }));
@@ -56,8 +57,64 @@ it('moves beyond a held first batch, then releases it without charging retries',
   expect(rpc.mock.calls.map(call => call[0])).toEqual(['merge_commit']);
   expect(rpc.mock.calls[0]![1].p_source_scored_ids).toEqual([51]);
   expect(values).toHaveBeenCalledTimes(51);
-  expect(order).toHaveBeenCalledWith('created_at', { ascending: false });
+  expect(order).toHaveBeenCalledWith('editorial_queue_at', { ascending: true });
   expect(filters.mock.calls).toEqual([['id', older.map(row => row.id)], ['id', [51, 52]]]);
-  expect(values.mock.calls.every(([value]) => JSON.stringify(value) === '{"claimed_at":null,"claim_id":null}')).toBe(true);
+  for (const [value] of values.mock.calls) {
+    expect(value).toEqual({ claimed_at: null, claim_id: null, editorial_queue_at: expect.any(String) });
+  }
   expect(unlock.mock.calls.flat()).toEqual([...older.map(row => row.claim_id), 'outside-review-cap']);
+});
+
+
+it('rotates beyond 250 holds across runs without letting later arrivals leapfrog', async () => {
+  const rows = Array.from({ length: 251 }, (_, i) => ({
+    id: i + 1, editorial_queue_at: '2026-12-17T00:00:00.000Z',
+    claimed_at: null as string | null, claim_id: null as string | null, attempt_count: 0,
+  }));
+  const db = { from: () => ({
+    select: () => {
+      const ordering: string[] = [];
+      const q = {
+        eq: () => q, lt: () => q, or: () => q,
+        order: (key: string) => { ordering.push(key); return q; },
+        limit: async (n: number) => {
+          expect(ordering).toEqual(['editorial_queue_at', 'id']);
+          return { error: null, data: rows.filter(r => !r.claim_id)
+            .sort((a, b) => a.editorial_queue_at.localeCompare(b.editorial_queue_at) || a.id - b.id).slice(0, n) };
+        },
+      };
+      return q;
+    },
+    update: (values: Record<string, unknown>) => {
+      let ids: number[] = [];
+      let token: string | null = null;
+      const matching = () => rows.filter(row => ids.includes(row.id) &&
+        (values.claim_id === null ? row.claim_id === token : !row.claim_id));
+      const q = {
+        eq: (key: string, value: unknown) => { if (key === 'id') ids = [value as number]; if (key === 'claim_id') token = value as string; return q; },
+        in: (_key: string, picked: number[]) => { ids = picked; return q; }, lt: () => q, or: () => q,
+        select: async () => ({ error: null, data: matching().map(row => ({ ...Object.assign(row, values) })) }),
+        then: (resolve: (value: unknown) => unknown) => { matching().forEach(row => Object.assign(row, values)); return resolve({ error: null }); },
+      };
+      return q;
+    },
+  }) } as unknown as StepContext['db'];
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2026-12-18T00:00:00Z'));
+    const held = [];
+    for (let i = 0; i < 5; i++) held.push(...await claimRecentAiMerge(db, 50));
+    expect(held.map(r => r.id)).toEqual(Array.from({ length: 250 }, (_, i) => i + 1));
+    await Promise.all(held.map(row => finishAiMergeClaim(db, row)));
+    rows.push(...Array.from({ length: 250 }, (_, i) => ({
+      id: 252 + i, editorial_queue_at: '2026-12-18T00:01:00.000Z',
+      claimed_at: null, claim_id: null, attempt_count: 0,
+    })));
+    vi.setSystemTime(new Date('2026-12-18T00:02:00Z'));
+    const next = await claimRecentAiMerge(db, 50);
+    expect(next.map(row => row.id).sort((a, b) => a - b)).toEqual([...Array.from({ length: 49 }, (_, i) => i + 1), 251]);
+    expect(rows.every(row => row.attempt_count === 0)).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });
