@@ -100,7 +100,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
           content: it.content,
           link: it.link,
           link_canonical: linkCanonical,
-          pub_date: effectivePubDate,
+          pub_date: channel.name === 'ai' ? it.pub_date : effectivePubDate,
           external_id: it.guid,
         }, { count: 'exact' }).select('id').single();
         if (insert.error) {

@@ -30,6 +30,7 @@ export interface DraftRow {
   content: string;
   source_item_ids: number[];
   scored: boolean;
+  claim_id: string | null;
   attempt_count: number;
   last_error: string | null;
   created_at: string;
@@ -41,6 +42,8 @@ export interface ScoredDraftRow {
   draft_id: number;
   content: string;
   merged: boolean;
+  editorial_candidate_offset?: number;
+  claim_id: string | null;
   published: boolean;
   attempt_count: number;
   last_error: string | null;
@@ -142,6 +145,23 @@ async function rpc<T>(db: SupabaseClient, name: string, args: object): Promise<T
   }
 }
 
+// Exact-row variant for the gated AI workflow. The update predicates enforce
+// readiness and the claim lock atomically; no other queued row can take its place.
+export async function claimAiPrePublish(
+  db: SupabaseClient, id: number, phase: 'render' | 'publish',
+): Promise<PrePublishRow[]> {
+  const now = new Date();
+  const expiry = new Date(+now - 30 * 60_000).toISOString();
+  const query = db.from('pre_publish').update({ claimed_at: now.toISOString(), claim_id: crypto.randomUUID() })
+    .eq('id', id).eq('channel', 'ai').eq('published', false).lt('attempt_count', 5)
+    .or(`claimed_at.is.null,claimed_at.lt.${expiry}`);
+  const { data, error } = await (phase === 'render'
+    ? query.is('content_html', null)
+    : query.not('content_html', 'is', null)).select('*');
+  if (error) throw new Error(`claim AI ${phase} row ${id}: ${error.message}`);
+  return (data ?? []) as PrePublishRow[];
+}
+
 // ----- claim wrappers -----
 
 export const claim = {
@@ -157,6 +177,50 @@ export const claim = {
     rpc<PrePublishRow[]>(db, 'claim_for_publish', { p_channel: channel, p_limit: limit }),
 };
 
+// Editorial holds rejoin the tail, so a bounded scan progresses across runs.
+// Queue time is not evidence of the event's date or editorial eligibility.
+export async function claimRecentAiMerge(db: SupabaseClient, limit: number): Promise<ScoredDraftRow[]> {
+  const now = new Date();
+  const expires = new Date(+now - 30 * 60_000).toISOString();
+  const eligible = `claimed_at.is.null,claimed_at.lt.${expires}`;
+  const { data: picks, error: readError } = await db.from('scored_drafts').select('id')
+    .eq('channel', 'ai').eq('merged', false).lt('attempt_count', 5).or(eligible)
+    .order('editorial_queue_at', { ascending: true }).order('id', { ascending: true }).limit(limit);
+  if (readError) throw new Error(`select AI merge claims: ${readError.message}`);
+  if (!picks?.length) return [];
+  // Recheck eligibility at claim time so competing readers cannot take the same rows.
+  const { data, error } = await db.from('scored_drafts')
+    .update({ claimed_at: now.toISOString(), claim_id: crypto.randomUUID() })
+    .in('id', picks.map(row => row.id)).eq('channel', 'ai').eq('merged', false)
+    .lt('attempt_count', 5).or(eligible).select('*');
+  if (error) throw new Error(`claim AI merge rows: ${error.message}`);
+  return (data ?? []) as ScoredDraftRow[];
+}
+
+// CAS on claim ownership: never unlock or charge a row re-claimed by another run.
+export async function finishAiMergeClaim(db: SupabaseClient, row: ScoredDraftRow, failure?: string, candidateOffset?: number): Promise<void> {
+  if (!row.claim_id) throw new Error(`missing merge claim token for scored draft ${row.id}`);
+  const { error } = await db.from('scored_drafts')
+    .update({
+      claimed_at: null, claim_id: null,
+      ...(failure === undefined ? { editorial_queue_at: new Date().toISOString(),
+        ...(candidateOffset === undefined ? {} : { editorial_candidate_offset: candidateOffset }) } : { attempt_count: row.attempt_count + 1, last_error: failure.slice(0, 1000) }),
+    })
+    .eq('id', row.id).eq('channel', 'ai').eq('merged', false).eq('claim_id', row.claim_id);
+  if (error) throw new Error(`finish AI merge claim ${row.id}: ${error.message}`);
+}
+
+// An empty editorial result is complete, not a retry or an empty merge-queue row.
+export async function finishEmptyAiScore(db: SupabaseClient, row: DraftRow): Promise<boolean> {
+  if (!row.claim_id) throw new Error(`missing score claim token for draft ${row.id}`);
+  const { data, error } = await db.from('drafts')
+    .update({ scored: true, claimed_at: null, claim_id: null, last_error: null })
+    .eq('id', row.id).eq('channel', 'ai').eq('scored', false).eq('claim_id', row.claim_id)
+    .select('id');
+  if (error) throw new Error(`complete empty AI score ${row.id}: ${error.message}`);
+  return data?.length === 1;
+}
+
 // ----- commit wrappers -----
 
 export const commit = {
@@ -168,6 +232,13 @@ export const commit = {
     rpc<number>(db, 'score_commit', {
       p_channel: channel, p_draft_id: draftId, p_scored_content: scored,
     }),
+  mergeAiPage: (db: SupabaseClient, args: {
+    title: string; summary: string; contentMd: string; tags: string[]; coverImage: string | null;
+    rows: { id: number; claim_id: string | null; continuation: string | null }[];
+  }) => rpc<number>(db, 'merge_commit_ai_page', {
+    p_title: args.title, p_summary: args.summary, p_content_md: args.contentMd,
+    p_tags: args.tags, p_cover_image: args.coverImage, p_rows: args.rows,
+  }),
   merge: (db: SupabaseClient, channel: Channel, args: {
     title: string; summary: string | null; contentMd: string;
     tags: string[]; coverImage: string | null; sourceScoredIds: number[];

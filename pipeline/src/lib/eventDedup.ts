@@ -125,7 +125,7 @@ export function parseScoredEvents(scoredContent: string): RawEvent[] {
       cur.score = parseScore(s[1]);
       continue;
     }
-    if (COMMENT_RE.test(line)) continue; // legacy 点评 marker — discard
+    if (COMMENT_RE.test(line) || /^\s*\*\*时间状态\*\*[:：]/.test(line)) continue;
     // a non-marker line — append to description if non-empty
     const trimmed = line.trim();
     if (trimmed.length > 0) {

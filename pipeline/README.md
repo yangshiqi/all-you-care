@@ -53,7 +53,7 @@ Helper steps: `tags` (tag aggregation), `reutersImage` (Reuters Daily Briefing c
 | `fetchRss` | Pulls RSS / OPML, writes `news_items` | rss-parser |
 | `fetchEmail` | Pulls newsletters from Gmail IMAP | imapflow / mailparser |
 | `compress` | LLM-compresses multiple items from one source into a single draft | Gemini Flash → Claude Haiku |
-| `score` | LLM-scores each draft + adds persona tags | Gemini Flash → Claude Haiku |
+| `score` | Scores AI events after checking staleness against linked RSS evidence | Gemini Flash → Claude Haiku |
 | `merge` | Merges scored drafts, dedups (rule + embedding), generates the issue outline | Claude Sonnet → Gemini Flash |
 | `render` | Renders the issue HTML (template for AI, LLM for SNOW) + picks a cover image | template / Claude |
 | `publish` | Writes to the `issues` table; optional preview email | nodemailer |
@@ -93,7 +93,7 @@ GitHub schedule is occasionally flaky, so there's also a cron-job.org fallback (
 cp .env.example .env.local   # fill in keys
 npm install
 npm run cli -- ai fetch            # run a single step
-npm run cli -- ai score --dry-run  # dry-run (no DB writes, no LLM calls)
+npm run cli -- ai score --dry-run  # skips LLM calls (still claims/releases DB rows)
 npm run cli -- ai score --limit 5  # cap the batch size
 npm run cli -- ai score --verbose  # turn on debug logging
 ```
@@ -255,3 +255,19 @@ From the design doc (full version linked above):
 ## License
 
 [AGPL-3.0-or-later](../LICENSE). Forking to run your own channel (finance / sports / any vertical daily) is totally fine; if you serve a modified version publicly you'll need to publish the changes under AGPL too. Commercial licensing available on request.
+
+### AI daily/weekly editorial admission
+
+The AI daily gate traces scored events to stored RSS article records and separates event date, source publication time, and collection time. It requires a verbatim excerpt with a complete event date and a second review of the dated action; headline, summary and top picks use admitted facts only. The weekly digest only uses new-format receipts and the events' dates, never the date on a legacy daily issue. Unverifiable candidates can reduce coverage and an empty admission holds the issue. Before enabling this on the live workflow, replay representative, sanitized historical inputs offline to audit false holds and model latency. Do not use the live pipeline's dry-run as a fixture runner.
+
+The AI workflow passes only the exact row produced by the preceding step. An operator retry of AI delivery must supply a same-day verified issue ID (`--row-id` or the manual workflow input). Snow and infra claim behavior is unchanged.
+
+**Interrupted-run recovery.** A full rerun with an existing draft returns no row ID; the safe skip is not evidence of publication. If the original, post-change workflow emitted the output ID, an eligible partial rerun can retry only the failed downstream job on the original commit. If persistence succeeded but output was interrupted, recover the exact ID from the original logs/read-only records: render the unrendered `pre_publish` ID, publish that rendered ID, or deliver the resulting same-day undelivered issue ID. Do not rerun a pre-change workflow, resend an old issue, or retry a potentially completed send before checking provider records. The dashboard and final AI transport also require the published receipt; validate the existing server-side Supabase credentials before rollout.
+
+**Delivery transport and cutover.** Callers select one channel explicitly. AI requires a claimed, same-day issue ID linked to a published freshness receipt; the transport never claims a row itself. Only a confirmed send to at least one recipient returns 2xx; check the mode result and failure counts for partial sends, and reconcile failed recipients rather than retrying the whole campaign. Verify the server environment and deploy the updated dashboard and transport before enabling the new AI workflow; do not let an old scheduled workflow run against the new gate.
+
+AI merge scans up to five batches of 50 scored rows per run, with up to 50 candidates per batch and 10 per model request. Deferred rows rejoin the queue tail and retain their per-row candidate position. If a contributing row still has unread candidates, issue creation atomically closes the old row and queues its unread suffix with the same source lineage. A failed issue commit does neither. Editorial deferrals and rows outside the review cap are released without using the error retry budget. A receipt-less legacy draft cannot reserve the period unless it is published or still being handled; it stays intact for audit and cannot be published via the new exact-ID path.
+
+AI scoring uses the same Beijing calendar window as merge. It drops only old events whose exact action and date in the linked RSS quote are confirmed by an independent review pass. Missing, conflicting, or ambiguous dates stay in the queue for verification. A verified all-stale draft completes without a scored row; an empty extraction otherwise consumes only the normal bounded scoring retry budget. The score is not permission to publish; merge independently verifies the event date, evidence, and whether there is a new action.
+
+**Database prerequisite:** Apply and verify `pipeline/supabase/migrations/0010_ai_editorial_queue_progress.sql` before changing the branch used by live AI workflows. Then apply and verify `0011_ai_merge_continuations.sql` for atomic issue/continuation commits. These migrations are additive; old workers ignore them. Do not enable the new worker before these fields are visible to PostgREST. Confirm the sender/dashboard cutover separately.

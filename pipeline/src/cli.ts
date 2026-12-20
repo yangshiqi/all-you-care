@@ -1,9 +1,9 @@
 // pipeline/src/cli.ts
-// Usage: tsx src/cli.ts <channel> <step> [--dry-run] [--limit N] [--verbose]
+// Usage: tsx src/cli.ts <channel> <step> [--dry-run] [--limit N] [--row-id ID] [--verbose]
 //   或 npm run cli -- <channel> <step> [...]   ← 注意必须有那个 `--`，否则 flag 会被 npm 吃掉
 
 // Auto-load pipeline/.env.local (no dep). In CI, the file doesn't exist; env comes from Secrets.
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 {
@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { createLogger } from './lib/log.js';
 import { createDb, type Channel } from './lib/db.js';
 import { loadChannel, channelDir } from './channels/load.js';
+import { positiveRowId } from './lib/freshness.js';
 import type { ChannelConfig } from './channels/types.js';
 
 const KNOWN_CHANNELS: readonly Channel[] = ['ai', 'snow', 'infra'];
@@ -38,13 +39,14 @@ interface ParsedArgs {
   step: string;
   dryRun: boolean;
   limit?: number;
+  rowId?: number;
   verbose: boolean;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
   const args = argv.slice(2);
   if (args.length < 2) {
-    console.error('Usage: pipeline <channel> <step> [--dry-run] [--limit N] [--verbose]');
+    console.error('Usage: pipeline <channel> <step> [--dry-run] [--limit N] [--row-id ID] [--verbose]');
     process.exit(2);
   }
   const channel = args[0] as Channel;
@@ -59,7 +61,14 @@ function parseArgs(argv: string[]): ParsedArgs {
   let limit: number | undefined;
   const li = rest.indexOf('--limit');
   if (li >= 0 && rest[li + 1]) limit = Number(rest[li + 1]);
-  return { channel, step, dryRun, ...(limit !== undefined ? { limit } : {}), verbose };
+  const rowFlags = rest.filter(arg => arg === '--row-id' || arg.startsWith('--row-id='));
+  const ri = rest.indexOf('--row-id');
+  const rowId = ri < 0 ? undefined : positiveRowId(rest[ri + 1]);
+  if (rowFlags.length > 1 || (rowFlags.length === 1 && rowId === undefined)) {
+    console.error('--row-id requires one positive, safe integer: --row-id ID');
+    process.exit(2);
+  }
+  return { channel, step, dryRun, ...(limit !== undefined ? { limit } : {}), rowId, verbose };
 }
 
 export interface StepContext {
@@ -70,6 +79,7 @@ export interface StepContext {
   now: Date;
   dryRun: boolean;
   limit?: number;
+  rowId?: number;
 }
 
 export interface StepResult {
@@ -77,6 +87,7 @@ export interface StepResult {
   skipped: number;
   failed: number;
   notes?: string;
+  rowId?: number;
 }
 
 type StepModule = { run: (ctx: StepContext) => Promise<StepResult> };
@@ -120,6 +131,7 @@ async function main() {
       log,
       now: new Date(),
       dryRun: args.dryRun,
+      rowId: args.rowId,
       ...(args.limit !== undefined ? { limit: args.limit } : {}),
     });
     log.info({
@@ -129,6 +141,9 @@ async function main() {
     }, 'step end');
     if (result.failed > 0 && result.processed === 0) {
       process.exit(1);
+    }
+    if (process.env.GITHUB_OUTPUT && result.rowId && !args.dryRun) {
+      appendFileSync(process.env.GITHUB_OUTPUT, `row_id=${result.rowId}\n`);
     }
     process.exit(0);
   } catch (e) {

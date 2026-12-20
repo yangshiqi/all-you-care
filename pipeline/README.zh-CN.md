@@ -47,7 +47,7 @@ fetch → compress → score → merge → render → publish
 | `fetchRss` | 拉 RSS / OPML，写 `news_items` | rss-parser |
 | `fetchEmail` | 从 Gmail IMAP 拉订阅邮件 | imapflow / mailparser |
 | `compress` | 把同来源多条新闻 LLM 压缩成 1 条 draft | Anthropic Claude |
-| `score` | LLM 给每条 draft 打分 + 加 persona 标签 | Anthropic Claude |
+| `score` | 按关联 RSS 原文筛明确过期的 AI 事件，再保留打分 | Anthropic Claude |
 | `merge` | 合并打过分的 drafts，去重、生成 issue 大纲 | Anthropic Claude |
 | `render` | 渲染 issue HTML（juice 内联 CSS）+ 选头图 | Claude + Juice |
 | `publish` | 写入 `issues` 表；可选 preview email | nodemailer |
@@ -79,7 +79,7 @@ GitHub schedule 偶尔不稳定，所以另外有一个 cron-job.org 兜底（�
 cp .env.example .env.local   # 填密钥
 npm install
 npm run cli -- ai fetch            # 跑某一步
-npm run cli -- ai score --dry-run  # dry-run（不写库 / 不调 LLM）
+npm run cli -- ai score --dry-run  # 不调 LLM，但仍会认领和释放数据库行
 npm run cli -- ai score --limit 5  # 限制处理条数
 npm run cli -- ai score --verbose  # 打开 debug 日志
 ```
@@ -217,3 +217,20 @@ pipeline/
 ## License
 
 [AGPL-3.0-or-later](../LICENSE)。fork 来跑自己的频道（金融 / 体育 / 任何领域日报）完全 OK；只是如果你把改过的版本对外提供服务，需要把改动也按 AGPL 开源。商业授权可联系作者。
+
+### AI 早报与周报：事件日期准入
+
+- 早报从评分稿回查各稿关联的原始 RSS 记录。事件日期、来源发稿时间、收录时间分别记录；RSS 没有发稿时间则留空。标题和摘要只由通过准入的事实生成，不再由模型从整个备选池自由合成。
+- 事件需要从同一条来源摘录拿到完整日期和动作，逐条经过第二轮核对；今日发稿、转载、旧闻背景、未来计划均不构成新事件。周报只聚合带新凭证的日报，并以事件日期筛选当周，不能把旧日报的发行日期当作事件日期。首次切换时，旧格式日报不进入周报。
+- 候选来源只接受可回溯的 RSS 单篇链接。短 RSS 摘要、只有邮件摘要、未写明完整日期等内容可能因此少发；没有合格内容时不刊发。上线前宜用真实历史素材做一次无写入对照，测可核验稿件的保留比例和模型耗时。现有旧期次不回填、不补发。本路径不依赖向量去重。
+- AI 工作流只传本次生成的行 ID。手动重试送达要指定当天且带凭证的期次：`npm run cli -- ai deliver --row-id <issue-id>`。日报已有草稿时，如需授权重试，需明确指定原 `pre_publish` ID 给 render、publish，publish 输出的 issue ID 才能给 deliver。不要用线上 `--dry-run` 代替离线测试。
+
+**中断恢复：** 若已有准入草稿，全流程重跑会正常跳过，不代表已发布。若同一新版运行的上游成功输出了行 ID，可按需仅重跑失败的下游；重跑会使用原运行的提交，不用于旧版运行。若数据库已经提交而 workflow 未收到 ID，从原日志或只读查询找回该期的确切 ID：未渲染用 `render --row-id <pre_publish_id>`，已渲染未发布用 `publish --row-id <pre_publish_id>`，已发布只用当天且未发送的 `deliver --row-id <issue_id>`。已投递、发送结果不明或跨日时先核对投递记录，不自动重发。仪表盘及发信服务也检查同一期准入记录；发信服务依赖现有 Supabase 服务端凭证，部署前核对配置，不做线上试投。
+
+**发信接口与切换：** 每次调用明确指定一个渠道。AI 只接收已认领的当天期次 ID，并核对已发布的准入凭证；发送端不负责认领。至少一位收件人发送成功才返回 2xx；部分成功须按模式结果和失败人数核对，不整批重发。切换前先核对服务端配置，确认新版后台及发送端就绪，再启用新版 AI 工作流；不要让旧版计划任务打到新门槛。
+
+AI 合稿每次最多检查五批已评分稿件，每批最多 50 行、50 条候选，每次模型请求最多 10 条。暂缓稿件排到队尾并保留候选进度。有候选进入期次但同一行仍有未审内容时，生成期次与重排未审内容在同一事务完成；失败则两者都不提交。编辑暂缓和未进入审查范围的稿件会释放，不扣故障重试额度。当期旧草稿若无凭证、未发布、也未被有效认领，不会挡住新稿；原记录仍保留审计，不能用新流程按旧 ID 发布。
+
+AI 打分和合稿使用相同的北京时间窗口。预筛只删除在关联 RSS 原文中有日期和动作、且通过独立复核的过期事件；时间缺失、冲突或有歧义的仍交给合稿核实。复核确认全为旧闻的草稿正常完成，不产生空打分记录；模型提取为空时按普通打分失败有限重试。打分不等于准许发布，合稿仍独立核对事件日期、原文和是否有新动作。
+
+**数据库前置步骤：** 切换正式 AI 工作流前，先应用并核验 `pipeline/supabase/migrations/0010_ai_editorial_queue_progress.sql`和 `0011_ai_merge_continuations.sql`，确认 PostgREST 可读写队列进度字段且能调用新的原子提交接口。旧版不依赖这些新增字段；发送端与后台切换仍需单独确认。

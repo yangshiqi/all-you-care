@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { hasPublishedAiReceipt } from '../../../../pipeline/src/lib/aiDelivery';
+import { todayCst } from '../../../../pipeline/src/lib/time';
 
 /**
  * 模式配置 — 现在统一读 pipeline `issues` 表，按 channel 区分。
@@ -20,8 +22,6 @@ const MODES = {
     timeRestriction: null,
   },
 } as const;
-
-type ModeType = keyof typeof MODES;
 
 /**
  * 获取 Brevo Campaign 的收件人列表
@@ -130,9 +130,31 @@ async function getListContacts(listId: number, apiKey: string) {
 /**
  * 从 Supabase issues 表获取要发送的内容
  * @param channel - 'ai' 或 'snow'
- * @param issueId - 可选：直接指定 issue id；否则取最新的 lang=zh_CN AND delivered=false
+ * @param issueId - AI 必须指定已认领期次；Snow 可选择最新未投递的中文期次
  */
 async function getIssueForDelivery(channel: string, issueId?: number) {
+  // Recheck at the transport boundary, including callers outside the dashboard.
+  // The AI transport must never choose a different issue on its own.
+  if (channel === 'ai') {
+    if (!Number.isSafeInteger(issueId) || !issueId || issueId < 1) {
+      throw new Error('An exact AI issue ID is required');
+    }
+    const url = process.env.SUPABASE_URL;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!url || !key) throw new Error('AI delivery verification is not configured');
+    const db = createClient(url, key, { auth: { persistSession: false } });
+    const lockExpiry = new Date(Date.now() - 5 * 60_000).toISOString();
+    const { data, error } = await db.from('issues')
+      .select('id, title, content_html, published_at, lang, channel, pre_publish_id')
+      .eq('id', issueId).eq('channel', 'ai').eq('lang', 'zh_CN').eq('delivered', false)
+      .gte('published_at', todayCst().isoStart).gte('delivering_at', lockExpiry).maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data || !await hasPublishedAiReceipt(db, data.pre_publish_id)) {
+      throw new Error('AI issue is not eligible for delivery');
+    }
+    return data;
+  }
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
@@ -350,7 +372,7 @@ function checkTimeRestriction(timeRestriction: TimeRestriction) {
  * 执行单个模式的邮件发送任务
  * @param mode - 模式名称（ai 或 snow）
  */
-async function executeMode(mode: ModeType, issueId?: number) {
+async function executeMode(mode: keyof typeof MODES, issueId?: number) {
   const modeConfig = MODES[mode];
   const { campaignId, channel, displayName, senderName: defaultSenderName, timeRestriction } = modeConfig;
 
@@ -466,7 +488,7 @@ async function executeMode(mode: ModeType, issueId?: number) {
 /**
  * GET 或 POST 请求处理
  * 支持通过查询参数 type 选择模式（ai 或 snow）
- * 如果不传 type，则遍历所有模式执行
+ * 必须显式指定一个模式；AI 须由调用方先认领当天的期次。
  */
 export async function GET(request: NextRequest) {
   return handleRequest(request);
@@ -524,176 +546,42 @@ async function handleRequest(request: NextRequest) {
       if (Number.isFinite(n)) issueIdArg = n;
     }
 
-    // 验证 type 参数
-    if (typeArg && !(typeArg in MODES)) {
-      return NextResponse.json(
-        { 
-          error: `无效的 type 参数 "${typeArg}"，只支持 "ai" 或 "snow"`,
-          usage: {
-            '不传参数': '遍历所有模式（ai 和 snow）',
-            'ai': '执行 ai 模式',
-            'snow': '执行 snow 模式',
-          }
-        },
-        { status: 400 }
-      );
+    // Never fan out: a retry of an AI refusal must not resend Snow.
+    if (typeArg !== 'ai' && typeArg !== 'snow') {
+      return NextResponse.json({ success: false, error: 'Specify one type: ai or snow' }, { status: 400 });
+    }
+    if (typeArg === 'ai' && (!Number.isSafeInteger(issueIdArg) || !issueIdArg || issueIdArg < 1)) {
+      return NextResponse.json({ success: false, error: 'An exact AI issue ID is required' }, { status: 400 });
     }
 
-    // 确定要执行的模式列表
-    const modesToExecute: ModeType[] = typeArg ? [typeArg as ModeType] : (Object.keys(MODES) as ModeType[]);
-
-    if (modesToExecute.length > 1) {
-      console.log(`📋 将依次执行 ${modesToExecute.length} 个模式: ${modesToExecute.join(', ')}\n`);
-    }
-
-    const allResults: Array<{
-      mode: ModeType;
-      success: boolean;
-      skipped?: boolean;
-      reason?: string | null;
-      error?: string;
-      results?: {
-        success: number;
-        failed: number;
-        errors: Array<{ email: string; error: string }>;
-        messageIds: Array<{ email: string; messageId: string }>;
-      };
-      latestContent?: {
-        title: string;
-        createdAt: string;
-      };
-    }> = [];
-    let hasError = false;
-
-    for (let i = 0; i < modesToExecute.length; i++) {
-      const mode = modesToExecute[i];
-      
-      try {
-        const result = await executeMode(mode, issueIdArg);
-        allResults.push(result);
-        
-        // 如果模式被跳过，显示跳过信息
-        if (result.skipped) {
-          console.log(`\n⏭️  ${MODES[mode].displayName} 模式已跳过`);
-          console.log(`   原因: ${result.reason}`);
-        }
-        
-        // 如果不是最后一个模式，添加分隔符
-        if (i < modesToExecute.length - 1) {
-          console.log('\n');
-        }
-      } catch (error) {
-        hasError = true;
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        console.error(`\n❌ ${MODES[mode].displayName} 模式执行失败:`, errorMessage);
-        if (error instanceof Error && error.stack) {
-          console.error('\n错误堆栈:');
-          console.error(error.stack);
-        }
-        
-        allResults.push({
-          mode,
-          success: false,
-          skipped: false,
-          error: errorMessage,
-        });
-        
-        // 如果不是最后一个模式，继续执行下一个
-        if (i < modesToExecute.length - 1) {
-          console.log('\n');
-        }
-      }
-    }
-
-    // 输出总体结果汇总
-    console.log(`\n${'='.repeat(60)}`);
-    console.log('📊 总体执行结果汇总');
-    console.log(`${'='.repeat(60)}`);
-    
-    allResults.forEach((result) => {
-      const modeConfig = MODES[result.mode];
-      if (result.skipped) {
-        console.log(`⏭️  ${modeConfig.displayName} 模式: 已跳过`);
-        console.log(`   原因: ${result.reason}`);
-      } else if (result.success && result.results) {
-        console.log(`✅ ${modeConfig.displayName} 模式: 成功`);
-        console.log(`   成功发送: ${result.results.success}, 失败: ${result.results.failed}`);
-      } else {
-        console.log(`❌ ${modeConfig.displayName} 模式: 失败`);
-        console.log(`   错误: ${result.error}`);
-      }
-    });
-
-    const successCount = allResults.filter(r => r.success).length;
-    const skippedCount = allResults.filter(r => r.skipped).length;
-    const totalCount = allResults.length;
-    
-    console.log(`\n总计: ${successCount}/${totalCount} 个模式执行成功`);
-    if (skippedCount > 0) {
-      console.log(`      ${skippedCount} 个模式因时间限制跳过`);
-    }
-    
-    if (hasError) {
-      console.log('\n⚠️  部分模式执行失败，请检查上面的错误信息');
-    } else {
-      console.log('\n🎉 所有模式执行完成！');
-    }
-
-    // 构建响应数据
-    const responseData: {
-      success: boolean;
-      message: string;
-      totalModes: number;
-      successCount: number;
-      skippedCount: number;
-      results: Array<{
-        mode: ModeType;
-        displayName: string;
-        success: boolean;
-        skipped?: boolean;
-        reason?: string | null;
-        error?: string;
-        totalRecipients?: number;
-        successCount?: number;
-        failedCount?: number;
-        latestContent?: {
-          title: string;
-          createdAt: string;
-        };
-        messageIds?: Array<{ email: string; messageId: string }>;
-        errors?: Array<{ email: string; error: string }>;
-      }>;
-    } = {
-      success: !hasError,
-      message: hasError 
-        ? `部分模式执行失败。成功: ${successCount}/${totalCount}, 跳过: ${skippedCount}`
-        : `所有模式执行完成。成功: ${successCount}/${totalCount}, 跳过: ${skippedCount}`,
-      totalModes: totalCount,
-      successCount,
-      skippedCount,
-      results: allResults.map(result => {
-        const modeConfig = MODES[result.mode];
-        return {
-          mode: result.mode,
-          displayName: modeConfig.displayName,
-          success: result.success,
-          skipped: result.skipped,
-          reason: result.reason,
-          error: result.error,
-          totalRecipients: result.results ? result.results.success + result.results.failed : undefined,
-          successCount: result.results?.success,
-          failedCount: result.results?.failed,
-          latestContent: result.latestContent,
-          messageIds: result.results?.messageIds.length ? result.results.messageIds.slice(0, 10) : undefined,
-          errors: result.results?.errors.length ? result.results.errors : undefined,
-        };
-      }),
-    };
-
-    return NextResponse.json(
-      responseData,
-      { status: hasError ? 207 : 200 } // 207 Multi-Status 表示部分成功
-    );
+    // Older callers interpret any 2xx as delivered. Never acknowledge an
+    // eligibility/configuration refusal, skip, or zero-recipient send as 2xx.
+    const result = await executeMode(typeArg, issueIdArg);
+    const sent = result.results?.success ?? 0;
+    const failed = result.results?.failed ?? 0;
+    const success = result.success && sent > 0;
+    const skipped = result.skipped ?? false;
+    // Partial delivery is not retried as a whole campaign: that would duplicate
+    // successful sends. Keep the per-recipient evidence for manual reconciliation.
+    return NextResponse.json({
+      success,
+      totalModes: 1,
+      successCount: success ? 1 : 0,
+      skippedCount: skipped ? 1 : 0,
+      results: [{
+        mode: typeArg,
+        displayName: MODES[typeArg].displayName,
+        success,
+        skipped,
+        reason: result.reason,
+        totalRecipients: sent + failed,
+        successCount: sent,
+        failedCount: failed,
+        latestContent: result.latestContent,
+        messageIds: result.results?.messageIds.slice(0, 10),
+        errors: result.results?.errors,
+      }],
+    }, { status: success ? 200 : skipped ? 409 : 502 });
   } catch (error) {
     console.error('\n❌ 执行失败:', error);
     
@@ -703,7 +591,8 @@ async function handleRequest(request: NextRequest) {
     
     return NextResponse.json(
       {
-        error: 'Failed to send latest AI news',
+        success: false,
+        error: 'Failed to send news',
         message: errorMessage,
       },
       { status: 500 }

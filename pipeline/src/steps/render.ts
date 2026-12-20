@@ -1,7 +1,8 @@
 // pipeline/src/steps/render.ts
+import { readFreshness } from '../lib/freshness.js';
 import type { StepContext, StepResult } from '../cli.js';
 import { resolveLlm } from '../channels/types.js';
-import { claim, commit, markFailed, type Channel, type PrePublishRow } from '../lib/db.js';
+import { claim, claimAiPrePublish, commit, markFailed, type Channel, type PrePublishRow } from '../lib/db.js';
 import { callLlm } from '../lib/llm.js';
 import { loadPrompt } from '../lib/prompt.js';
 import { sanitizeIssueHtml } from '../lib/sanitize.js';
@@ -472,12 +473,21 @@ const SNOW_CSS = `
 
 export async function run(ctx: StepContext): Promise<StepResult> {
   const { channel, channelDir, db, log, dryRun } = ctx;
-  const claimed = await claim.forRender(db, channel.name, 5);
+  if (channel.name === 'ai' && !ctx.rowId) {
+    return { processed: 0, skipped: 1, failed: 0, notes: 'no admitted AI row ID' };
+  }
+  const claimed = channel.name === 'ai'
+    ? await claimAiPrePublish(db, ctx.rowId!, 'render')
+    : await claim.forRender(db, channel.name, 5);
   let processed = 0,
     failed = 0;
 
+  let rowId: number | undefined;
   for (const pp of claimed) {
     try {
+      if (channel.name === 'ai' && !readFreshness(pp.content_md)) {
+        throw new Error('AI draft lacks a valid freshness receipt');
+      }
       if (dryRun) {
         log.info({ event: 'dry_run', would_render: pp.id }, '');
         await markFailed.prePublish(db, pp.id, 'dry_run_release');
@@ -536,6 +546,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
         );
         if (!r.sent) log.info({ event: 'infra_email_skip', pre_publish_id: pp.id, reason: r.reason }, '');
       }
+      if (channel.name === 'ai') rowId = pp.id;
       processed++;
     } catch (e) {
       const msg = (e as Error).message;
@@ -544,5 +555,5 @@ export async function run(ctx: StepContext): Promise<StepResult> {
       await markFailed.prePublish(db, pp.id, msg);
     }
   }
-  return { processed, skipped: 0, failed, notes: `claimed ${claimed.length}` };
+  return { processed, skipped: 0, failed, rowId, notes: `claimed ${claimed.length}` };
 }

@@ -1,6 +1,10 @@
 name: pipeline-step
 on:
   workflow_call:
+    outputs:
+      row_id:
+        description: Exact row emitted by this step (if any)
+        value: ${{ jobs.run.outputs.row_id }}
     inputs:
       channel:
         type: string
@@ -9,6 +13,9 @@ on:
         type: string
         required: true
       flags:
+        type: string
+        default: ""
+      row_id:
         type: string
         default: ""
       timeout:
@@ -20,6 +27,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout }}
+    outputs:
+      row_id: ${{ steps.pipeline.outputs.row_id }}
     defaults:
       run:
         working-directory: pipeline
@@ -32,7 +41,9 @@ jobs:
           cache-dependency-path: pipeline/package-lock.json
       - run: npm ci
       - name: Run pipeline step
+        id: pipeline
         env:
+          PIPELINE_ROW_ID: ${{ inputs.row_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -47,4 +58,9 @@ jobs:
           # Only the `deliver` step reads this. CI = always live; the safety
           # gate exists to protect local dev / staging against accidental sends.
           DELIVER_LIVE: '1'
-        run: npm run cli -- ${{ inputs.channel }} ${{ inputs.step }} ${{ inputs.flags }}
+        run: |
+          row_args=()
+          if [[ -n "$PIPELINE_ROW_ID" ]]; then
+            row_args=(--row-id "$PIPELINE_ROW_ID")
+          fi
+          npm run cli -- ${{ inputs.channel }} ${{ inputs.step }} ${{ inputs.flags }} "${row_args[@]}"

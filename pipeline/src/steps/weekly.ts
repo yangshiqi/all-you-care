@@ -3,29 +3,10 @@
 // Weekly digest: aggregates 7 days of daily issues into a trend/action report.
 
 import type { StepContext, StepResult } from '../cli.js';
-import { resolveLlm } from '../channels/types.js';
-import { callLlm } from '../lib/llm.js';
-import { loadPrompt } from '../lib/prompt.js';
 import { pickCoverImage } from '../lib/coverImage.js';
-import { trackUsage } from '../lib/usage.js';
+import { blocksAiPeriod, issueEditorial, weeklyFreshClaims } from '../lib/freshness.js';
 
 type Persona = 'creator' | 'engineer' | 'investor';
-const PERSONA_KEYS: readonly Persona[] = ['creator', 'engineer', 'investor'];
-
-interface DailyPayload {
-  title: string;
-  date: string;
-  top_picks?: { title: string; description: string; links: string[]; score: number }[];
-  by_persona?: Record<Persona, { title: string; description: string; links: string[]; score: number }[]>;
-  general?: { title: string; link: string }[];
-}
-
-interface WeeklyEvent {
-  title: string;
-  description: string;
-  score: number;
-  date: string;
-}
 
 interface WeeklyLlmOutput {
   headline: string;
@@ -34,6 +15,7 @@ interface WeeklyLlmOutput {
     one_liner: string;
     follow_up: string | null;
     why_matters: string;
+    source_url?: string;
   }[];
   actions: Record<Persona, string[]>;
   one_number: {
@@ -73,7 +55,8 @@ function renderWeeklyContent(out: WeeklyLlmOutput): string {
         <h3><span class="event-index">${String(i + 1).padStart(2, '0')}</span> ${escapeHtml(e.title)}</h3>
         <p class="event-summary">${escapeHtml(e.one_liner)}</p>
         ${e.follow_up ? `<p class="event-followup"><strong>后续进展</strong> ${escapeHtml(e.follow_up)}</p>` : ''}
-        <p class="event-insight">${escapeHtml(e.why_matters)}</p>
+        ${e.why_matters ? `<p class="event-insight">${escapeHtml(e.why_matters)}</p>` : ''}
+        ${e.source_url ? `<p><a href="${escapeHtml(e.source_url)}">原文</a></p>` : ''}
       </div>
     </article>`).join('\n');
     parts.push(`<section class="section">
@@ -329,7 +312,7 @@ const WEEKLY_CSS = `
 // ---- Step entrypoint ------------------------------------------------------
 
 export async function run(ctx: StepContext): Promise<StepResult> {
-  const { channel, channelDir, db, log, dryRun, now } = ctx;
+  const { channel, db, log, dryRun, now } = ctx;
 
   // Determine the week range (Monday–Saturday, CST).
   // Runs on Sunday: covers Mon(yesterday-5) to Sat(yesterday).
@@ -354,13 +337,13 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   log.info({ event: 'weekly_range', weekStart: weekStartStr, weekEnd: weekEndStr, slug: weekSlug }, '');
 
   // Idempotency: skip if this week's digest already exists.
-  const { data: existing } = await db.from('pre_publish')
-    .select('id, title')
+  const { data: existing, error: existingError } = await db.from('pre_publish')
+    .select('id, title, content_md, published, claimed_at')
     .eq('channel', channel.name)
     .eq('issue_type', 'weekly')
-    .gte('created_at', isoWeekStart)
-    .limit(1);
-  const existingRow = existing?.[0] as { id: number; title: string } | undefined;
+    .gte('created_at', isoWeekStart);
+  if (existingError) throw new Error(`weekly period lookup: ${existingError.message}`);
+  const existingRow = existing?.find(row => blocksAiPeriod(row, now));
   if (existingRow) {
     log.info({ event: 'weekly_skip_exists', id: existingRow.id, title: existingRow.title }, 'weekly already exists');
     return { processed: 0, skipped: 0, failed: 0, notes: `weekly already exists as pre_publish ${existingRow.id}` };
@@ -385,60 +368,19 @@ export async function run(ctx: StepContext): Promise<StepResult> {
     return { processed: 0, skipped: 0, failed: 0, notes: 'no daily issues' };
   }
 
-  // Extract all events with their dates.
-  const events: WeeklyEvent[] = [];
-  for (const row of dailyPp as { content_md: string; created_at: string }[]) {
-    try {
-      const p = JSON.parse(row.content_md) as DailyPayload;
-      const date = p.date ?? row.created_at.slice(0, 10);
-      for (const tp of p.top_picks ?? []) {
-        events.push({ title: tp.title, description: tp.description, score: tp.score, date });
-      }
-      for (const pk of PERSONA_KEYS) {
-        for (const card of p.by_persona?.[pk] ?? []) {
-          events.push({ title: card.title, description: card.description, score: card.score, date });
-        }
-      }
-      for (const g of p.general ?? []) {
-        events.push({ title: g.title, description: '', score: 0, date });
-      }
-    } catch { /* skip non-JSON */ }
+  const claims = weeklyFreshClaims(dailyPp.map(row => row.content_md), weekStartStr, weekEndStr);
+  if (!claims.length || dryRun) {
+    log.info({ event: dryRun ? 'dry_run' : 'freshness_hold', admitted: claims.length }, 'no weekly issue created');
+    return { processed: 0, skipped: dailyPp.length, failed: 0, notes: dryRun ? 'dry-run' : 'freshness_hold' };
   }
-
-  log.info({ event: 'weekly_events', count: events.length, issues: dailyPp.length }, '');
-
-  if (dryRun) {
-    log.info({ event: 'dry_run', events: events.length, issues: dailyPp.length }, '');
-    return { processed: 0, skipped: 0, failed: 0, notes: `dry-run: ${events.length} events from ${dailyPp.length} issues` };
-  }
-
-  // LLM call.
-  const payload = { events: events.map(e => ({ title: e.title, description: (e.description ?? '').slice(0, 150), score: e.score, date: e.date })) };
-  const prompt = await loadPrompt(channelDir, 'weekly', {
-    week_start: weekStartStr,
-    week_end: weekEndStr,
-    issue_count: String(dailyPp.length),
-    json_payload: JSON.stringify(payload),
-  });
-
-  const llmCfg = resolveLlm(channel, 'weekly');
-  const llm = await callLlm<WeeklyLlmOutput>({
-    prompt,
-    expectJson: true,
-    model: llmCfg.model,
-    maxTokens: llmCfg.maxTokens,
-    temperature: llmCfg.temperature,
-    chain: llmCfg.chain,
-    log,
-  });
-  await trackUsage(db, { channel: channel.name, step: 'weekly', provider: llm.provider, model: llm.model, input_tokens: llm.inputTokens, output_tokens: llm.outputTokens }, log);
-
-  const out = llm.json;
-  if (!out) throw new Error('weekly LLM returned no JSON');
-
-  // Build title.
-  let headline = typeof out.headline === 'string' ? out.headline.trim() : '';
-  if (!headline) headline = '本周 AI 行业要闻';
+  const { top, headline, summary } = issueEditorial(claims);
+  const out: WeeklyLlmOutput = {
+    headline, tags: [],
+    top_events: top.map(c => ({ title: c.title, one_liner: `${c.eventDate}：${c.fact}`,
+      source_url: c.sourceUrl, follow_up: null, why_matters: '' })),
+    actions: { creator: [], engineer: [], investor: [] },
+    one_number: { value: String(claims.length), context: '本期经来源核对且发生于本周的新进展' },
+  };
   const issueTitle = `[AI]周报 - ${weekStartStr.slice(5)}~${weekEndStr.slice(5)}：${headline}`;
 
   // Render HTML.
@@ -447,6 +389,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
 
   const weeklyPayload = {
     ...out,
+    freshness: { version: 1, claims },
     title: issueTitle,
     week_start: weekStartStr,
     week_end: weekEndStr,
@@ -475,7 +418,7 @@ ${innerHtml}
     .insert({
       channel: channel.name,
       title: issueTitle,
-      summary: out.headline,
+      summary,
       content_md: JSON.stringify(weeklyPayload),
       content_html: contentHtml,
       tags: out.tags ?? [],
@@ -496,9 +439,9 @@ ${innerHtml}
     pre_publish_id: inserted.id,
     title: issueTitle,
     week: weekSlug,
-    events: events.length,
+    events: claims.length,
     top_events: out.top_events.length,
   }, '');
 
-  return { processed: 1, skipped: 0, failed: 0, notes: `pre_publish ${inserted.id}: ${issueTitle}` };
+  return { processed: 1, skipped: 0, failed: 0, rowId: inserted.id, notes: `pre_publish ${inserted.id}: ${issueTitle}` };
 }

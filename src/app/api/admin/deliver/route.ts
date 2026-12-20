@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { confirmedAiSend, hasPublishedAiReceipt } from '../../../../../pipeline/src/lib/aiDelivery';
+import { todayCst } from '../../../../../pipeline/src/lib/time';
 
 const DELIVER_URLS: Record<string, string> = {
   ai: 'https://www.snapallx.com/api/send-latest-ai-news?type=ai',
@@ -16,7 +18,7 @@ export async function POST(req: Request) {
     const fd = await req.formData();
     issueId = Number(fd.get('issue_id'));
   }
-  if (!issueId || !Number.isFinite(issueId)) {
+  if (!issueId || !Number.isSafeInteger(issueId) || issueId < 1) {
     return NextResponse.json({ error: 'issue_id required' }, { status: 400 });
   }
 
@@ -24,14 +26,37 @@ export async function POST(req: Request) {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY!;
   const sb = createClient(url, key, { auth: { persistSession: false } });
 
+  const { data: target, error: targetErr } = await sb.from('issues').select('channel, lang, pre_publish_id, published_at')
+    .eq('id', issueId).maybeSingle();
+  if (targetErr) return NextResponse.json({ error: targetErr.message }, { status: 500 });
+  if (!target) return NextResponse.json({ error: 'issue not found' }, { status: 404 });
+
+  const ai = target.channel === 'ai';
+  const today = todayCst().isoStart;
+  if (ai) {
+    try {
+      if (target.lang !== 'zh_CN' || !(Date.parse(target.published_at) >= Date.parse(today)) ||
+          !await hasPublishedAiReceipt(sb, target.pre_publish_id)) {
+        return NextResponse.json({ error: 'AI issue is not eligible for delivery' }, { status: 409 });
+      }
+    } catch (e) {
+      return NextResponse.json({ error: (e as Error).message }, { status: 500 });
+    }
+    if (process.env.DELIVER_LIVE !== '1') {
+      return NextResponse.json({ ok: true, issue_id: issueId, dry_safety: true, note: 'Not sent; AI issue remains pending' });
+    }
+  }
+
   // CLAIM: 5-min delivering_at lock
   const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
-  const { data: claimed, error: claimErr } = await sb.from('issues')
+  const claimQuery = sb.from('issues')
     .update({ delivering_at: new Date().toISOString() } as never)
     .eq('id', issueId)
     .eq('delivered', false)
-    .or(`delivering_at.is.null,delivering_at.lt.${fiveMinAgo}`)
-    .select('*');
+    .or(`delivering_at.is.null,delivering_at.lt.${fiveMinAgo}`);
+  const { data: claimed, error: claimErr } = await (ai
+    ? claimQuery.eq('channel', 'ai').eq('lang', 'zh_CN').eq('pre_publish_id', target.pre_publish_id).gte('published_at', today)
+    : claimQuery).select('*');
   if (claimErr) return NextResponse.json({ error: claimErr.message }, { status: 500 });
   const issue = (claimed as { id: number; channel: string; delivery_attempt_count: number }[] | null)?.[0];
   if (!issue) return NextResponse.json({ error: 'already delivered or being delivered' }, { status: 409 });
@@ -63,6 +88,9 @@ export async function POST(req: Request) {
     const deliverUrl = `${baseDeliverUrl}${sep}issue_id=${issue.id}`;
     const resp = await fetch(deliverUrl, { method: 'GET', signal: AbortSignal.timeout(30_000) });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+    if (ai && !confirmedAiSend(await resp.json().catch(() => null))) {
+      throw new Error('AI delivery provider did not confirm a subscriber send');
+    }
     await sb.from('issues').update({
       delivered: true,
       delivered_at: new Date().toISOString(),

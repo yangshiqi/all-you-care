@@ -1,37 +1,48 @@
 // pipeline/src/steps/deliver.ts
 // Triggered by CLI or workflow_dispatch (admin button uses /api/admin/deliver, not this).
-// `pipeline ai deliver` defaults to "newest undelivered issue **from today (CST)**".
+// AI requires an exact, admitted issue ID from today (CST).
 // Stale unsent issues are intentionally skipped — we don't want yesterday's
 // digest landing in subscriber inboxes the day after.
 
 import type { StepContext, StepResult } from '../cli.js';
 import type { IssueRow } from '../lib/db.js';
+import { confirmedAiSend, hasPublishedAiReceipt } from '../lib/aiDelivery.js';
 import { todayCst } from '../lib/time.js';
 
 export async function run(ctx: StepContext): Promise<StepResult> {
   const { channel, db, log, dryRun, now } = ctx;
   const today = todayCst(now);
 
+  if (channel.name === 'ai') {
+    if (!ctx.rowId) return { processed: 0, skipped: 1, failed: 0, notes: 'no published AI issue ID' };
+    const { data: issue, error: issueError } = await db.from('issues').select('pre_publish_id')
+      .eq('id', ctx.rowId).eq('channel', 'ai').maybeSingle();
+    if (issueError) throw new Error(issueError.message);
+    if (!await hasPublishedAiReceipt(db, issue?.pre_publish_id ?? null)) {
+      return { processed: 0, skipped: 1, failed: 0, notes: 'AI issue lacks a valid freshness receipt' };
+    }
+  }
   // CLAIM: 5-min delivering_at lock, restricted to issues published today (CST).
   // lang=zh_CN: the downstream Brevo route at /api/send-latest-ai-news only
   // dispatches zh_CN issues; claiming any other lang would mismatch.
   const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
-  const { data: claimedRows, error: claimErr } = await db.from('issues')
+  const query = db.from('issues')
     .update({ delivering_at: new Date().toISOString() } as never)
     .eq('channel', channel.name)
     .eq('lang', 'zh_CN')
     .eq('delivered', false)
     .gte('published_at', today.isoStart)
     .or(`delivering_at.is.null,delivering_at.lt.${fiveMinAgo}`)
-    .order('published_at', { ascending: false })
-    .limit(1)
-    .select('*');
+  const scoped = channel.name === 'ai' ? query.eq('id', ctx.rowId!) : query;
+  const { data: claimedRows, error: claimErr } = await scoped
+    .order('published_at', { ascending: false }).limit(1).select('*');
   if (claimErr) {
     log.error({ event: 'deliver_claim_fail', err: claimErr.message }, '');
     return { processed: 0, skipped: 0, failed: 1, notes: claimErr.message };
   }
   const issue = (claimedRows as IssueRow[] | null)?.[0];
   if (!issue) {
+    if (channel.name === 'ai') return { processed: 0, skipped: 1, failed: 0, notes: 'pinned AI issue not eligible for delivery' };
     // Observability: did we skip because no issue was published today, or
     // because there was a stale undelivered one we're now refusing to send?
     const { data: stale } = await db.from('issues')
@@ -89,15 +100,9 @@ export async function run(ctx: StepContext): Promise<StepResult> {
   try {
     const resp = await fetch(targetUrl, { method: 'GET', signal: AbortSignal.timeout(30_000) });
     const bodyText = await resp.text();
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${bodyText.slice(0, 200)}`);
 
-    // Parse the route's JSON body. Shape (see
-    // src/app/api/send-latest-ai-news/route.ts):
-    //   { success, results: [{ mode, success, error?, successCount?, failedCount?, ... }] }
-    // The route returns HTTP 207 (Multi-Status, technically still 2xx and thus
-    // resp.ok === true) when ANY mode fails — including the case where Brevo
-    // 401's the recipient-list query and zero emails get sent. Checking only
-    // resp.ok used to silently mark issues delivered=true in that scenario.
+    // Preserve valid per-mode diagnostics even on non-2xx responses. HTTP
+    // errors must still fail delivery, whatever the provider body claims.
     let modeError: string | null = null;
     let bodySuccess = true;
     try {
@@ -108,11 +113,11 @@ export async function run(ctx: StepContext): Promise<StepResult> {
       if (Array.isArray(results)) {
         const ours = results.find(
           (r) => typeof r === 'object' && r !== null && (r as { mode?: unknown }).mode === channel.name,
-        ) ?? results[0];
+        ) ?? (channel.name === 'ai' ? undefined : results[0]);
         if (ours && typeof ours === 'object') {
           const r = ours as { success?: unknown; error?: unknown; successCount?: unknown; failedCount?: unknown };
-          if (typeof r.successCount === 'number') successCount = r.successCount;
-          if (typeof r.failedCount === 'number') failedCount = r.failedCount;
+          if (typeof r.successCount === 'number' && Number.isSafeInteger(r.successCount) && r.successCount >= 0) successCount = r.successCount;
+          if (typeof r.failedCount === 'number' && Number.isSafeInteger(r.failedCount) && r.failedCount >= 0) failedCount = r.failedCount;
           if (r.success === false) bodySuccess = false;
           if (typeof r.error === 'string') modeError = r.error;
         }
@@ -128,7 +133,7 @@ export async function run(ctx: StepContext): Promise<StepResult> {
       if (resp.status === 207) bodySuccess = false;
     }
 
-    if (!bodySuccess) {
+    if (!resp.ok || !bodySuccess || (channel.name === 'ai' && !confirmedAiSend(parsedBody))) {
       throw new Error(
         `route reported failure (HTTP ${resp.status}): ${modeError ?? bodyText.slice(0, 200)}`,
       );
