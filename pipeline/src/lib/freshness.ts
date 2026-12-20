@@ -36,7 +36,7 @@ export interface FreshnessReceipt {
 
 const months = 'January February March April May June July August September October November December'.split(' ');
 
-function validDay(value: unknown): value is string {
+export function validDay(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
@@ -56,14 +56,14 @@ export function sourceUrl(value: unknown): string | null {
     return url.toString();
   } catch { return null; }
 }
-const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
+export const normalizeEvidence = (s: string) => s.replace(/\s+/g, ' ').trim();
 const safeText = (value: unknown, max: number): value is string =>
   typeof value === 'string' && value.trim().length > 0 && value.length <= max && !/[\r\n<>]/.test(value);
 const keyPart = (s: unknown): s is string => typeof s === 'string' && /^[a-z0-9][a-z0-9_-]{1,95}$/.test(s);
 
 // Match an explicit absolute date, not a source timestamp, relative word or
 // a bare month/day. Editorial verification separately checks what it dates.
-function mentionsDay(quote: string, day: string): boolean {
+export function mentionsDay(quote: string, day: string): boolean {
   const [y, m, d] = day.split('-').map(Number) as [number, number, number];
   const month = months[m - 1]!;
   const english = new RegExp(
@@ -85,11 +85,11 @@ export function validateProposal(
   if (!candidate || !source || !url || !candidate.sourceIds.includes(source.id)) return null;
   if (!inWindow(p.eventDate, start, end) || !keyPart(p.topic) || !keyPart(p.stage)) return null;
   if (!safeText(p.title, 100) || !safeText(p.fact, 300) || !safeText(p.evidence, 650)) return null;
-  if (p.evidence.length < 18 || !norm(source.text).includes(norm(p.evidence)) || !mentionsDay(p.evidence, p.eventDate)) return null;
+  if (p.evidence.length < 18 || !normalizeEvidence(source.text).includes(normalizeEvidence(p.evidence)) || !mentionsDay(p.evidence, p.eventDate)) return null;
   if (p.persona !== null && !['creator', 'engineer', 'investor'].includes(p.persona)) return null;
   return {
     candidateId: candidate.id, sourceId: source.id, eventDate: p.eventDate,
-    evidence: norm(p.evidence), topic: p.topic, stage: p.stage, title: p.title.trim(),
+    evidence: normalizeEvidence(p.evidence), topic: p.topic, stage: p.stage, title: p.title.trim(),
     fact: p.fact.trim(), persona: p.persona, score: candidate.score,
     sourceUrl: url, sourcePublishedAt: source.publishedAt, sourceCollectedAt: source.collectedAt,
   };
@@ -98,7 +98,7 @@ export function validateProposal(
 export const eventKey = (claim: FreshClaim): string => `${claim.topic}:${claim.stage}:${claim.eventDate}`;
 
 export const evidenceKey = (claim: FreshClaim): string =>
-  JSON.stringify([claim.eventDate, sourceUrl(claim.sourceUrl), norm(claim.evidence)]);
+  JSON.stringify([claim.eventDate, sourceUrl(claim.sourceUrl), normalizeEvidence(claim.evidence)]);
 
 export function blocksAiPeriod(row: { published: boolean; claimed_at: string | null; content_md: string }, now: Date): boolean {
   return row.published !== false || !!readFreshness(row.content_md) ||

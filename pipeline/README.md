@@ -53,7 +53,7 @@ Helper steps: `tags` (tag aggregation), `reutersImage` (Reuters Daily Briefing c
 | `fetchRss` | Pulls RSS / OPML, writes `news_items` | rss-parser |
 | `fetchEmail` | Pulls newsletters from Gmail IMAP | imapflow / mailparser |
 | `compress` | LLM-compresses multiple items from one source into a single draft | Gemini Flash → Claude Haiku |
-| `score` | LLM-scores each draft + adds persona tags | Gemini Flash → Claude Haiku |
+| `score` | Scores AI events after checking staleness against linked RSS evidence | Gemini Flash → Claude Haiku |
 | `merge` | Merges scored drafts, dedups (rule + embedding), generates the issue outline | Claude Sonnet → Gemini Flash |
 | `render` | Renders the issue HTML (template for AI, LLM for SNOW) + picks a cover image | template / Claude |
 | `publish` | Writes to the `issues` table; optional preview email | nodemailer |
@@ -93,7 +93,7 @@ GitHub schedule is occasionally flaky, so there's also a cron-job.org fallback (
 cp .env.example .env.local   # fill in keys
 npm install
 npm run cli -- ai fetch            # run a single step
-npm run cli -- ai score --dry-run  # dry-run (no DB writes, no LLM calls)
+npm run cli -- ai score --dry-run  # skips LLM calls (still claims/releases DB rows)
 npm run cli -- ai score --limit 5  # cap the batch size
 npm run cli -- ai score --verbose  # turn on debug logging
 ```
@@ -267,3 +267,5 @@ The AI workflow passes only the exact row produced by the preceding step. An ope
 **Delivery transport and cutover.** Callers select one channel explicitly. AI requires a claimed, same-day issue ID linked to a published freshness receipt; the transport never claims a row itself. Only a confirmed send to at least one recipient returns 2xx; check the mode result and failure counts for partial sends, and reconcile failed recipients rather than retrying the whole campaign. Verify the server environment and deploy the updated dashboard and transport before enabling the new AI workflow; do not let an old scheduled workflow run against the new gate.
 
 AI merge scans up to five batches of 50 recent scored rows in one run. Editorial deferrals and rows outside the review cap are released without using the error retry budget. A receipt-less legacy draft cannot reserve the period unless it is published or still being handled; it stays intact for audit and cannot be published via the new exact-ID path.
+
+AI scoring uses the same Beijing calendar window as merge. It drops only old events backed by a dated quote from the same linked original RSS material. Missing, conflicting, or ambiguous dates stay in the queue for verification. A draft with no remaining events is completed without a scored row. The score is not permission to publish; merge independently verifies the event date, evidence, and whether there is a new action.

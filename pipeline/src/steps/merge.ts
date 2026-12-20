@@ -5,9 +5,9 @@ import { claim, claimRecentAiMerge, commit, finishAiMergeClaim, markFailed } fro
 import { callLlm } from '../lib/llm.js';
 import { loadPrompt } from '../lib/prompt.js';
 import { pickCoverImage } from '../lib/coverImage.js';
-import { todayCst } from '../lib/time.js';
+import { aiEditorialWindow, todayCst } from '../lib/time.js';
 import type { ScoredDraftRow } from '../lib/db.js';
-import { blocksAiPeriod, daysBefore, eventKey, evidenceKey, issueEditorial, readFreshness } from '../lib/freshness.js';
+import { blocksAiPeriod, eventKey, evidenceKey, issueEditorial, readFreshness } from '../lib/freshness.js';
 import { admitDailyClaims } from '../lib/freshnessEvidence.js';
 import { trackUsage } from '../lib/usage.js';
 import { runInfraMerge } from './infraMerge.js';
@@ -34,7 +34,7 @@ async function runAiMerge(ctx: StepContext, claimed: ScoredDraftRow[], acceptedR
 
   // Normal runs cover the previous and current Beijing calendar days. Monday
   // also admits Saturday because there is no Sunday daily issue.
-  const start = daysBefore(today.date, today.weekday === '周一' ? 2 : 1);
+  const { start } = aiEditorialWindow(now);
   const { data: recent, error } = await db.from('pre_publish')
     .select('content_md').eq('channel', 'ai').eq('published', true).eq('issue_type', 'daily')
     .gte('created_at', `${start}T00:00:00+08:00`);

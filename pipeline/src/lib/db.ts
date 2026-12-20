@@ -30,6 +30,7 @@ export interface DraftRow {
   content: string;
   source_item_ids: number[];
   scored: boolean;
+  claim_id: string | null;
   attempt_count: number;
   last_error: string | null;
   created_at: string;
@@ -206,6 +207,17 @@ export async function finishAiMergeClaim(db: SupabaseClient, row: ScoredDraftRow
     })
     .eq('id', row.id).eq('channel', 'ai').eq('merged', false).eq('claim_id', row.claim_id);
   if (error) throw new Error(`finish AI merge claim ${row.id}: ${error.message}`);
+}
+
+// An empty editorial result is complete, not a retry or an empty merge-queue row.
+export async function finishEmptyAiScore(db: SupabaseClient, row: DraftRow): Promise<boolean> {
+  if (!row.claim_id) throw new Error(`missing score claim token for draft ${row.id}`);
+  const { data, error } = await db.from('drafts')
+    .update({ scored: true, claimed_at: null, claim_id: null, last_error: null })
+    .eq('id', row.id).eq('channel', 'ai').eq('scored', false).eq('claim_id', row.claim_id)
+    .select('id');
+  if (error) throw new Error(`complete empty AI score ${row.id}: ${error.message}`);
+  return data?.length === 1;
 }
 
 // ----- commit wrappers -----

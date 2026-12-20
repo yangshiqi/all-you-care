@@ -47,7 +47,7 @@ fetch → compress → score → merge → render → publish
 | `fetchRss` | 拉 RSS / OPML，写 `news_items` | rss-parser |
 | `fetchEmail` | 从 Gmail IMAP 拉订阅邮件 | imapflow / mailparser |
 | `compress` | 把同来源多条新闻 LLM 压缩成 1 条 draft | Anthropic Claude |
-| `score` | LLM 给每条 draft 打分 + 加 persona 标签 | Anthropic Claude |
+| `score` | 按关联 RSS 原文筛明确过期的 AI 事件，再保留打分 | Anthropic Claude |
 | `merge` | 合并打过分的 drafts，去重、生成 issue 大纲 | Anthropic Claude |
 | `render` | 渲染 issue HTML（juice 内联 CSS）+ 选头图 | Claude + Juice |
 | `publish` | 写入 `issues` 表；可选 preview email | nodemailer |
@@ -79,7 +79,7 @@ GitHub schedule 偶尔不稳定，所以另外有一个 cron-job.org 兜底（�
 cp .env.example .env.local   # 填密钥
 npm install
 npm run cli -- ai fetch            # 跑某一步
-npm run cli -- ai score --dry-run  # dry-run（不写库 / 不调 LLM）
+npm run cli -- ai score --dry-run  # 不调 LLM，但仍会认领和释放数据库行
 npm run cli -- ai score --limit 5  # 限制处理条数
 npm run cli -- ai score --verbose  # 打开 debug 日志
 ```
@@ -230,3 +230,5 @@ pipeline/
 **发信接口与切换：** 每次调用明确指定一个渠道。AI 只接收已认领的当天期次 ID，并核对已发布的准入凭证；发送端不负责认领。至少一位收件人发送成功才返回 2xx；部分成功须按模式结果和失败人数核对，不整批重发。切换前先核对服务端配置，确认新版后台及发送端就绪，再启用新版 AI 工作流；不要让旧版计划任务打到新门槛。
 
 AI 合稿每次最多检查五批已评分稿件，每批 50 条，优先近期稿件。编辑暂缓和未进入审查范围的稿件会释放，不扣故障重试额度。当期旧草稿若无凭证、未发布、也未被有效认领，不会挡住新稿；原记录仍保留审计，不能用新流程按旧 ID 发布。
+
+AI 打分和合稿使用相同的北京时间窗口。预筛只删除同一关联 RSS 原文能明确证明的过期事件；时间缺失、冲突或有歧义的仍交给合稿核实。全被过滤的草稿正常完成，不产生空打分记录。打分不等于准许发布，合稿仍独立核对事件日期、原文和是否有新动作。

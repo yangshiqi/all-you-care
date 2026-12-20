@@ -48,3 +48,11 @@ export function todayCst(d: Date = new Date()): { date: string; weekday: string;
   const isoStart = `${date}T00:00:00+08:00`;
   return { date, weekday, isoStart };
 }
+
+// The score prefilter and merge gate must use the same calendar window. Monday
+// also admits Saturday, because there is no Sunday daily issue.
+export function aiEditorialWindow(d: Date) {
+  const { date: end, weekday } = todayCst(d);
+  const days = weekday === '周一' ? 2 : 1;
+  return { start: new Date(Date.parse(end) - days * 86_400_000).toISOString().slice(0, 10), end };
+}
