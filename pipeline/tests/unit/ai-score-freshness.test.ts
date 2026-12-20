@@ -19,11 +19,11 @@ const oldEvent = { title: '原签约', description: '9 月签署的协议', link
 const newEvent = { title: '重申平台中立', description: '此次只重申平台中立', links: [url], score: 8,
   event: { date: '2026-12-17', evidence: fresh, sourceId: 1 } };
 const window = { start: '2026-12-17', end: '2026-12-18' };
-const score = (...events: unknown[]) => applyAiScoreFreshness({ events }, [original], window.start, window.end);
+const score = (...events: unknown[]) => applyAiScoreFreshness({ events }, [original], window.start, window.end, async () => [0]);
 
 describe('AI scoring prefilter', () => {
-  it('drops the expressly stale signed deal, not the independently dated new action in the same report', () => {
-    const result = score(oldEvent, newEvent);
+  it('drops the expressly stale signed deal, not the independently dated new action in the same report', async () => {
+    const result = await score(oldEvent, newEvent);
     expect(result).toMatchObject({ stale: 1, retained: 1, pending: 0 });
     expect(parseScoredEvents(result.content)).toEqual([{ title: newEvent.title, links: [url],
       description: newEvent.description, score: 8 }]);
@@ -36,20 +36,20 @@ describe('AI scoring prefilter', () => {
     { ...oldEvent, event: { ...oldEvent.event, evidence: old + ' ' + fresh } },
     { ...oldEvent, event: { ...oldEvent.event, evidence: 'NVIDIA signed the deal on September 2, 2026.' } },
     { ...oldEvent, event: { ...oldEvent.event, date: '2027-02-30' } },
-  ])('keeps ambiguous or unbound events for independent verification', event => {
-    const result = score(event);
+  ])('keeps ambiguous or unbound events for independent verification', async event => {
+    const result = await score(event);
     expect(result).toMatchObject({ stale: 0, retained: 1, pending: 1 });
     expect(result.content).toContain('待核实');
     expect(parseScoredEvents(result.content)[0]?.description).toBe(event.description);
   });
-  it('does not use whitespace-only or malformed output as an empty editorial result', () => {
-    expect(() => applyAiScoreFreshness({ events: [{ title: 'junk' }] }, [], window.start, window.end)).toThrow();
-    expect(() => applyAiScoreFreshness(null, [], window.start, window.end)).toThrow();
+  it('does not use whitespace-only or malformed output as an empty editorial result', async () => {
+    await expect(applyAiScoreFreshness({ events: [{ title: 'junk' }] }, [], window.start, window.end)).rejects.toThrow();
+    await expect(applyAiScoreFreshness(null, [], window.start, window.end)).rejects.toThrow();
   });
-  it('matches the Monday catch-up window and does not borrow publication timestamps', () => {
+  it('matches the Monday catch-up window and does not borrow publication timestamps', async () => {
     expect(aiEditorialWindow(new Date('2026-12-21T00:00:00Z'))).toEqual({ start: '2026-12-19', end: '2026-12-21' });
     expect(aiEditorialWindow(new Date('2026-12-22T00:00:00Z'))).toEqual({ start: '2026-12-21', end: '2026-12-22' });
-    expect(applyAiScoreFreshness({ events: [oldEvent] }, [], window.start, window.end)).toMatchObject({ pending: 1, stale: 0 });
+    expect(await applyAiScoreFreshness({ events: [oldEvent] }, [], window.start, window.end)).toMatchObject({ pending: 1, stale: 0 });
   });
 });
 
@@ -73,7 +73,7 @@ describe('scoring step integration', () => {
   beforeEach(() => call.mockReset());
   it('commits only the retained event to the existing scored queue format', async () => {
     const { ctx, rpc, update } = context();
-    call.mockResolvedValue({ json: { events: [oldEvent, newEvent] } });
+    call.mockResolvedValueOnce({ json: { events: [oldEvent, newEvent] } }).mockResolvedValueOnce({ json: { stale: [0] } });
     await expect(run(ctx)).resolves.toMatchObject({ processed: 1, failed: 0 });
     expect(rpc.mock.calls[1]).toEqual(['score_commit', expect.objectContaining({ p_scored_content: expect.stringContaining(newEvent.title) })]);
     expect(rpc.mock.calls[1]![1].p_scored_content).not.toContain(oldEvent.title);
@@ -82,11 +82,29 @@ describe('scoring step integration', () => {
   });
   it('completes an all-stale draft without an empty score row or retry penalty', async () => {
     const { ctx, rpc, selected, update } = context();
-    call.mockResolvedValue({ json: { events: [oldEvent] } });
+    call.mockResolvedValueOnce({ json: { events: [oldEvent] } }).mockResolvedValueOnce({ json: { stale: [0] } });
     await expect(run(ctx)).resolves.toMatchObject({ processed: 0, skipped: 1, failed: 0 });
     expect(rpc).toHaveBeenCalledOnce();
     expect(update).toHaveBeenCalledWith({ scored: true, claimed_at: null, claim_id: null, last_error: null });
     expect(selected).toHaveBeenCalledWith('claim_id', 'claim-8');
+  });
+  it('retries empty extraction from a nonempty draft instead of discarding it', async () => {
+    const { ctx, rpc, update } = context();
+    call.mockResolvedValue({ json: { events: [] } });
+    await expect(run(ctx)).resolves.toMatchObject({ processed: 0, skipped: 0, failed: 1 });
+    expect(rpc.mock.calls.map(c => c[0])).toEqual(['claim_for_score', 'mark_failed_draft']);
+    expect(update).not.toHaveBeenCalled();
+  });
+  it.each([false, true])('keeps the new action paired with the old signing quote (review down: %s)', async unavailable => {
+    const { ctx, rpc, update } = context();
+    call.mockResolvedValueOnce({ json: { events: [{ ...newEvent, event: oldEvent.event }] } });
+    if (unavailable) call.mockRejectedValueOnce(new Error('429 fixture'));
+    else call.mockResolvedValueOnce({ json: { stale: [] } });
+    await expect(run(ctx)).resolves.toMatchObject({ processed: 1, failed: 0 });
+    expect(call.mock.calls[1]![0].prompt).toContain(newEvent.title);
+    expect(rpc.mock.calls[1]![1].p_scored_content).toContain(newEvent.title);
+    expect(rpc.mock.calls[1]![1].p_scored_content).toContain('待核实');
+    expect(update).not.toHaveBeenCalled();
   });
   it('treats invalid model output as a retryable failure, not an editorial discard', async () => {
     const { ctx, rpc, update } = context();

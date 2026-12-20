@@ -37,13 +37,18 @@ export function scoreEvidenceForDraft(rows: { id: number; link: string | null;
     .map(({ id, url, text }) => ({ id, url, text }));
 }
 
-export function applyAiScoreFreshness(output: unknown, sources: ScoreEvidence[], start: string, end: string) {
+export type StaleProposal = {
+  index: number; title: string; description: string; date: string; quote: string; source: ScoreEvidence;
+};
+
+export async function applyAiScoreFreshness(output: unknown, sources: ScoreEvidence[], start: string, end: string,
+  reviewStale?: (proposals: StaleProposal[]) => Promise<unknown>,
+) {
   const { events } = resultSchema.parse(output);
   const byId = new Map(sources.map(source => [source.id, source]));
-  let stale = 0;
-  let pending = 0;
-  const blocks: string[] = [];
-  for (const evt of events) {
+  if (events.length === 0) throw new Error('AI score returned no candidates; not a verified all-stale draft');
+  const proposals: StaleProposal[] = [];
+  const candidates = events.map((evt, index) => {
     const ref = evt.event;
     const original = ref ? byId.get(ref.sourceId) : undefined;
     const links = new Set(evt.links.map(sourceUrl).filter((url): url is string => !!url));
@@ -51,8 +56,25 @@ export function applyAiScoreFreshness(output: unknown, sources: ScoreEvidence[],
     const backed = ref && original && links.has(original.url) && validDay(ref.date)
       && original.text.includes(quote) && quote.length >= 18 && !PUBLICATION_LABEL.test(quote)
       && [...quote.matchAll(ABSOLUTE_DATE)].length === 1 && mentionsDay(quote, ref.date);
-    if (backed && ref.date < start) { stale++; continue; }
-    const needsReview = !backed || ref.date > end;
+    const old = !!backed && ref.date < start;
+    if (old && proposals.length < 16) {
+      proposals.push({ index, title: evt.title, description: evt.description, date: ref.date, quote, source: original });
+    }
+    return { evt, index, links, old, needsReview: !backed || ref.date > end };
+  });
+  // Source, literal quote and date nominate an event; an independent reviewer
+  // must match that quote to this exact action before scoring can discard it.
+  const accepted = proposals.length ? await reviewStale?.(proposals) : undefined;
+  const eligible = new Set(proposals.map(p => p.index));
+  const approved = Array.isArray(accepted) && accepted.every(i => Number.isSafeInteger(i) && eligible.has(i))
+    ? new Set<number>(accepted) : new Set<number>();
+  let stale = 0;
+  let pending = 0;
+  const blocks: string[] = [];
+  for (const candidate of candidates) {
+    const { evt, links, index, old } = candidate;
+    if (old && approved.has(index)) { stale++; continue; }
+    const needsReview = candidate.needsReview || old;
     if (needsReview) pending++;
     // Preserve the existing scored_drafts Markdown contract; a score can only
     // order candidates, never give editorial permission to publish.
