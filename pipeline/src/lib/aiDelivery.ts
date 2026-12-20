@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { readFreshness } from './freshness.js';
+import { readFreshness } from './freshness';
 
 export async function hasPublishedAiReceipt(db: Pick<SupabaseClient, 'from'>, prePublishId: number | null) {
   if (!Number.isSafeInteger(prePublishId) || !prePublishId || prePublishId < 1) return false;
